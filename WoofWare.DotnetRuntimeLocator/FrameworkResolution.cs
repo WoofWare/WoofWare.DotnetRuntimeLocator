@@ -39,10 +39,12 @@ public static partial class DotnetRuntime
     ///         does: property names are case-sensitive, the first of two equal names counts, and comments are allowed.
     ///     </para>
     ///     <para>
-    ///         The answer is highest level first: a framework comes after every framework which names it as a base,
-    ///         so for an ASP.NET Core application, Microsoft.AspNetCore.App comes before Microsoft.NETCore.App even
-    ///         though the SDK lists them the other way round. This is the order of hostfxr's own list, less the
-    ///         application, which hostfxr puts first. The application's directory is not in the answer.
+    ///         The answer is in the order of hostfxr's own list, less the application, which hostfxr puts first. A
+    ///         framework is appended when it is first resolved and moved to the end each time another reference to it
+    ///         is met, so for an ASP.NET Core application, Microsoft.AspNetCore.App comes before Microsoft.NETCore.App
+    ///         even though the SDK lists them the other way round. That is not a full dependency order: a base which
+    ///         was reached once and not met again can stay ahead of a framework which names it later. The application's
+    ///         directory is not in the answer.
     ///     </para>
     ///     <para>
     ///         This models launching the application as <c>dotnet app.dll</c> with no command-line options, under
@@ -54,10 +56,11 @@ public static partial class DotnetRuntime
     ///         Some settings hostfxr honours are not modelled, and are refused with
     ///         <see cref="NotSupportedException" /> rather than ignored: <c>applyPatches</c> and
     ///         <c>rollForwardOnNoCandidateFx</c>; <c>rollForward</c> on an individual framework reference;
-    ///         DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX; a runtimeconfig.dev.json which sets a roll-forward setting or
-    ///         names frameworks; multi-level lookup, which hostfxr may do on Windows for an application targeting a
-    ///         .NET before 7; and a few malformed values on which hostfxr's behaviour is undefined, such as a
-    ///         framework name which is not a string.
+    ///         DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX and DOTNET_DISABLE_RUNTIME_VERSIONS; a runtimeconfig.dev.json
+    ///         which sets a roll-forward setting or names frameworks (or, on Windows, sets a tfm); multi-level lookup,
+    ///         which hostfxr may do on Windows for an application targeting a .NET before 7; two installed versions of
+    ///         the chosen framework which differ only in build metadata; and a few malformed values on which hostfxr's
+    ///         behaviour is undefined, such as a framework name which is not a string.
     ///     </para>
     ///     <para>
     ///         Framework names are compared ordinally, so on a case-insensitive filesystem a reference which spells
@@ -66,7 +69,7 @@ public static partial class DotnetRuntime
     /// </remarks>
     /// <param name="dllPath">
     ///     Path to an OutputType=Exe .dll file, which must exist. As hostfxr does, symbolic links in it are resolved
-    ///     (except on Windows) before the runtimeconfig.json beside it is looked for.
+    ///     (except on Windows) before the runtimeconfig.json beside it is looked for, named after the file it leads to.
     /// </param>
     /// <param name="dotnet">
     ///     Path to the `dotnet` binary which you would use e.g. in `dotnet exec` to run the DLL specified by
@@ -92,19 +95,31 @@ public static partial class DotnetRuntime
     /// <exception cref="NotSupportedException">A setting described above, which is not modelled, is in effect.</exception>
     public static IReadOnlyList<ResolvedFramework> ResolveFrameworksForDll(string dllPath, string? dotnet = null)
     {
-        // Validates the extension, which RuntimeConfigPathForDll would otherwise report against the resolved path.
+        // Validates the extension of the path the caller gave.
         RuntimeConfigPathForDll(dllPath);
 
-        if (!File.Exists(dllPath))
+        // hostfxr takes the application's realpath, and finds the runtimeconfig beside that, named after it less its
+        // last extension (get_runtime_config_paths_from_app), whatever that extension is. The realpath comes first:
+        // .NET's own file APIs collapse `..` without regard to links.
+        var app = OperatingSystem.IsWindows() ? Path.GetFullPath(dllPath) : RealPath(dllPath);
+        if (!File.Exists(app))
             throw new FileNotFoundException($"ResolveFrameworksForDll requires the DLL to exist: {dllPath}", dllPath);
 
-        // hostfxr takes the application's realpath, and finds the runtimeconfig beside that, under its name.
-        var configFilePath = RuntimeConfigPathForDll(OperatingSystem.IsWindows() ? dllPath : RealPath(dllPath));
+        var appDirectory = Path.GetDirectoryName(app) ??
+                           throw new ArgumentException($"dll path {dllPath} had no parent");
+        var configFilePath = Path.Combine(appDirectory,
+            $"{Path.GetFileNameWithoutExtension(app)}.runtimeconfig.json");
 
         // hostfxr's pal::getenv reports an empty variable as unset.
         if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX")))
             throw new NotSupportedException(
                 "DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX is set. hostfxr takes the default roll-forward policy from it, and this library does not model that.");
+
+        // The installation is listed by this process's hostfxr, which may not be the one the given `dotnet` loads, and
+        // older ones ignore this variable.
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_DISABLE_RUNTIME_VERSIONS")))
+            throw new NotSupportedException(
+                "DOTNET_DISABLE_RUNTIME_VERSIONS is set. Whether hostfxr honours it depends on the hostfxr which `dotnet` loads, and this library lists the installation with its own process's hostfxr.");
 
         var appConfig = ReadConfigForResolution(configFilePath) switch
         {
@@ -133,21 +148,45 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
-    ///     <paramref name="path" /> with every symbolic link in it resolved, as C's <c>realpath</c> resolves it.
+    ///     <paramref name="path" /> with every symbolic link in it resolved, as C's <c>realpath</c> resolves it: a
+    ///     <c>..</c> steps up from wherever the components before it, links resolved, led.
     /// </summary>
     private static string RealPath(string path)
     {
-        var full = Path.GetFullPath(path);
-        var parent = Path.GetDirectoryName(full);
-        if (parent is null) return full;
+        var absolute = Path.IsPathRooted(path) ? path : Path.Combine(Environment.CurrentDirectory, path);
+        return Resolve("/", absolute.Split('/', StringSplitOptions.RemoveEmptyEntries), 0);
 
-        var here = Path.Combine(RealPath(parent), Path.GetFileName(full));
-        var info = new FileInfo(here);
-        if (info.LinkTarget is null) return here;
+        // `resolved` is a directory with no links in it; resolve `components` on top of it.
+        static string Resolve(string resolved, IReadOnlyList<string> components, int depth)
+        {
+            // realpath gives up on a link loop (ELOOP); so does this.
+            if (depth > 40) throw new IOException($"Too many levels of symbolic links resolving {string.Join('/', components)}");
 
-        // One step at a time, so that each relative target is read against a directory which is itself resolved.
-        var target = info.ResolveLinkTarget(false);
-        return target is null ? here : RealPath(target.FullName);
+            foreach (var component in components)
+            {
+                if (component == ".") continue;
+
+                if (component == "..")
+                {
+                    resolved = Path.GetDirectoryName(resolved) ?? resolved;
+                    continue;
+                }
+
+                var next = Path.Combine(resolved, component);
+                var target = new FileInfo(next).LinkTarget;
+                if (target is null)
+                {
+                    resolved = next;
+                    continue;
+                }
+
+                resolved = target.StartsWith('/')
+                    ? Resolve("/", target.Split('/', StringSplitOptions.RemoveEmptyEntries), depth + 1)
+                    : Resolve(resolved, target.Split('/', StringSplitOptions.RemoveEmptyEntries), depth + 1);
+            }
+
+            return resolved;
+        }
     }
 
     /// <summary>
@@ -211,8 +250,20 @@ public static partial class DotnetRuntime
         if (installed is null) return null;
 
         if (policy != RollForward.Disable)
+        {
+            // Two installed versions differing only in build metadata tie, and hostfxr takes whichever readdir listed
+            // last; the installation reaches us sorted, so that order is lost.
+            var chosen = FxVersion.ParseOrNull(installed.Version);
+            if (env.Frameworks.Any(other =>
+                    string.Equals(other.Name, installed.Name, StringComparison.Ordinal)
+                    && !string.Equals(other.Version, installed.Version, StringComparison.Ordinal)
+                    && FxVersion.ParseOrNull(other.Version) == chosen))
+                throw new NotSupportedException(
+                    $"Framework '{installed.Name}' is installed at versions differing from '{installed.Version}' only in build metadata. hostfxr chooses among them by the order the filesystem lists them in, which this library cannot see.");
+
             return (new ResolvedFramework(reference.Name, installed.Version,
                 Path.Combine(installed.Path, installed.Version)), installed);
+        }
 
         // On the exact path hostfxr appends the requested version's spelling to the framework's directory, and takes
         // the result if it holds the framework's deps.json. The installed version matched that spelling ignoring case,
@@ -235,7 +286,8 @@ public static partial class DotnetRuntime
             using (devDocument)
             {
                 if (FirstMember(devDocument.RootElement, "runtimeOptions") is { ValueKind: JsonValueKind.Object } devOptions)
-                    foreach (var name in DevResolutionProperties)
+                    // On Windows the tfm decides whether hostfxr may do multi-level lookup.
+                    foreach (var name in OperatingSystem.IsWindows() ? DevResolutionProperties.Append("tfm") : DevResolutionProperties)
                         if (FirstMember(devOptions, name) is not null)
                             return new ConfigForResolution.Unsupported(
                                 $"The runtimeconfig.dev.json at {devPath} sets `{name}`, which affects framework resolution, and this library does not model a runtimeconfig.dev.json.");
@@ -289,7 +341,8 @@ public static partial class DotnetRuntime
 
         var start = bytes is [0xEF, 0xBB, 0xBF, ..] ? 3 : 0;
         var reader = new Utf8JsonReader(bytes.AsSpan(start),
-            new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip });
+            // rapidjson sets no depth limit.
+            new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip, MaxDepth = int.MaxValue });
 
         JsonDocument parsed;
         try
@@ -310,8 +363,47 @@ public static partial class DotnetRuntime
             return false;
         }
 
+        if (FirstNumberTooBig(parsed.RootElement) is { } tooBig)
+        {
+            parsed.Dispose();
+            failure = $"hostfxr cannot parse {path} as JSON: the number {tooBig} is too big for a double.";
+            return false;
+        }
+
         document = parsed;
         return true;
+    }
+
+    /// <summary>
+    ///     The first number in <paramref name="element" /> which rapidjson rejects as too big for a double, or null.
+    /// </summary>
+    private static string? FirstNumberTooBig(JsonElement element)
+    {
+        // An explicit stack, so that a deeply nested file cannot exhaust ours.
+        var pending = new Stack<JsonElement>();
+        pending.Push(element);
+        while (pending.Count > 0)
+        {
+            var next = pending.Pop();
+            switch (next.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (var property in next.EnumerateObject()) pending.Push(property.Value);
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var item in next.EnumerateArray()) pending.Push(item);
+                    break;
+                case JsonValueKind.Number:
+                    var raw = next.GetRawText();
+                    if (!double.TryParse(raw, System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out var value)
+                        || double.IsInfinity(value))
+                        return raw;
+                    break;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -375,6 +467,8 @@ public static partial class DotnetRuntime
             if (rollForward.ValueKind != JsonValueKind.String)
                 return Undefined("a `rollForward` which is not a string");
 
+            // hostfxr reads strings up to a NUL.
+            if (rollForward.GetString()!.Contains('\0')) return Undefined("a `rollForward` holding NUL");
             var parsed = ParseRollForwardName(rollForward.GetString()!);
             if (parsed is null)
                 return new ConfigForResolution.Invalid(
@@ -392,6 +486,7 @@ public static partial class DotnetRuntime
         if (FirstMember(options, "tfm") is { } tfmValue)
         {
             if (tfmValue.ValueKind != JsonValueKind.String) return Undefined("a `tfm` which is not a string");
+            if (tfmValue.GetString()!.Contains('\0')) return Undefined("a `tfm` holding NUL");
             tfm = tfmValue.GetString();
         }
 
@@ -460,12 +555,14 @@ public static partial class DotnetRuntime
             return (null,
                 new ConfigForResolution.Invalid($"The runtimeconfig at {path} has a framework reference with no `name`."));
         if (name.ValueKind != JsonValueKind.String) return (null, undefined("a framework name which is not a string"));
+        if (name.GetString()!.Contains('\0')) return (null, undefined("a framework name holding NUL"));
 
         if (FirstMember(element, "version") is not { } version)
             return (null, new ConfigForResolution.Invalid(
                 $"The runtimeconfig at {path} has no `version` for framework '{name.GetString()}'."));
         if (version.ValueKind != JsonValueKind.String)
             return (null, undefined("a framework version which is not a string"));
+        if (version.GetString()!.Contains('\0')) return (null, undefined("a framework version holding NUL"));
 
         return (name.GetString(), null);
     }
