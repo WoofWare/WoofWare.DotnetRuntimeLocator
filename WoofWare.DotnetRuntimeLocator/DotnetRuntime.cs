@@ -73,7 +73,7 @@ internal class DotnetRuntimeSelection
 /// <summary>
 ///     Module to hold methods for automatically identifying a .NET runtime.
 /// </summary>
-public static class DotnetRuntime
+public static partial class DotnetRuntime
 {
     /// <summary>
     ///     The policy which <paramref name="value" /> names, as hostfxr's roll_forward_option_from_string decides it: a
@@ -108,23 +108,28 @@ public static class DotnetRuntime
         return null;
     }
 
+    /// <summary>
+    ///     The policy a framework reference ends up with, given the one its runtimeconfig sets (or the default,
+    ///     Minor): hostfxr's runtime_config.cpp lets DOTNET_ROLL_FORWARD override it.
+    /// </summary>
+    /// <exception cref="ArgumentException">DOTNET_ROLL_FORWARD is set to something other than a policy name.</exception>
+    private static RollForward ApplyRollForwardEnv(RollForward fromConfig)
+    {
+        var rollForwardEnvVar = Environment.GetEnvironmentVariable("DOTNET_ROLL_FORWARD");
+
+        // hostfxr's pal::getenv reports an empty variable as unset.
+        if (string.IsNullOrEmpty(rollForwardEnvVar)) return fromConfig;
+
+        return ParseRollForwardName(rollForwardEnvVar) ??
+               throw new ArgumentException(
+                   $"Unable to parse the value of environment variable DOTNET_ROLL_FORWARD, which was: '{rollForwardEnvVar}'. hostfxr accepts exactly the six policy names (Disable, LatestPatch, Minor, LatestMinor, Major, LatestMajor), in any casing but with nothing added, and refuses to launch on anything else.");
+    }
+
     /// <returns>For each requested runtime in the RuntimeOptions, the resolved place in which to find that runtime.</returns>
     internal static IReadOnlyDictionary<string, DotnetRuntimeSelection> SelectRuntime(RuntimeOptions options,
         DotnetEnvironmentInfo env)
     {
-        var rollForwardEnvVar = Environment.GetEnvironmentVariable("DOTNET_ROLL_FORWARD");
-        RollForward rollForward;
-        if (string.IsNullOrEmpty(rollForwardEnvVar))
-        {
-            // hostfxr's pal::getenv reports an empty variable as unset.
-            rollForward = options.RollForward ?? RollForward.Minor;
-        }
-        else
-        {
-            rollForward = ParseRollForwardName(rollForwardEnvVar) ??
-                          throw new ArgumentException(
-                              $"Unable to parse the value of environment variable DOTNET_ROLL_FORWARD, which was: '{rollForwardEnvVar}'. hostfxr accepts exactly the six policy names (Disable, LatestPatch, Minor, LatestMinor, Major, LatestMajor), in any casing but with nothing added, and refuses to launch on anything else.");
-        }
+        var rollForward = ApplyRollForwardEnv(options.RollForward ?? RollForward.Minor);
 
         IReadOnlyDictionary<string, RequestedFramework> desiredVersions;
         if (options.IncludedFrameworks == null)
@@ -150,67 +155,61 @@ public static class DotnetRuntime
             desiredVersions = SoleVersionPerFramework(options.IncludedFrameworks);
         }
 
+        var rollForwardToPrerelease = RollForwardToPrereleaseFromEnv();
+
+        return desiredVersions.Select(desired =>
+        {
+            // hostfxr's runtime_config.cpp gives a framework reference prefer_release when the requested
+            // version is a release and DOTNET_ROLL_FORWARD_TO_PRERELEASE is not set.
+            var preferRelease = !desired.Value.ParsedVersion.IsPrerelease && !rollForwardToPrerelease;
+            var installed = ResolveAgainstInstalled(desired.Key, desired.Value, rollForward, preferRelease, env);
+            return (desired.Key,
+                installed is null ? new DotnetRuntimeSelection() : new DotnetRuntimeSelection(installed));
+        }).ToDictionary();
+    }
+
+    /// <summary>
+    ///     The installed framework which hostfxr's <c>resolve_framework_reference</c> resolves one reference to:
+    ///     framework <paramref name="name" /> at <paramref name="desired" />, under <paramref name="rollForward" />.
+    ///     <paramref name="preferRelease" /> is hostfxr's <c>prefer_release</c>: search the release versions on their
+    ///     own first, and fall back to the whole list only when that finds nothing, which is what stops an installed
+    ///     preview displacing a release.
+    /// </summary>
+    /// <returns>The installed framework, or null when hostfxr would find none.</returns>
+    private static DotnetEnvironmentFrameworkInfo? ResolveAgainstInstalled(string name, RequestedFramework desired,
+        RollForward rollForward, bool preferRelease, DotnetEnvironmentInfo env)
+    {
         if (rollForward == RollForward.Disable)
             // hostfxr's "exact" compatibility range consults no list of versions: fx_resolver.cpp
             // appends the requested version string to the framework directory and takes that directory
             // or nothing. So none of what follows applies to it -- no version is parsed, none is
             // rejected for ranking below the request, and a release is not preferred to a prerelease.
-            return desiredVersions
-                .Select(desired => (desired.Key, ExactDirectoryFor(desired.Key, desired.Value, env)))
-                .ToDictionary();
+            return ExactDirectoryFor(name, desired, env);
 
-        IReadOnlyDictionary<string, IReadOnlyList<RuntimeOnDisk>> availableRuntimes = env
-            .Frameworks.SelectMany(availableFramework =>
-            {
-                // hostfxr skips an installed framework whose version string it cannot parse, rather than
-                // failing: fx_resolver.cpp pushes onto its version_list only when fx_ver_t::parse succeeds.
-                // So one unrecognisable directory name does not make every lookup fail.
-                var availableVersion = FxVersion.ParseOrNull(availableFramework.Version);
-                if (availableVersion is null) return [];
-
-                if (!desiredVersions.TryGetValue(availableFramework.Name, out var desiredVersion))
-                {
-                    // we don't desire this framework at any version; skip it
-                    return [];
-                }
-
-                if (availableVersion < desiredVersion.ParsedVersion)
-                {
-                    // It's never desired to roll *backward*.
-                    return [];
-                }
-
-                return new List<(string, RuntimeOnDisk)>
-                    { (availableFramework.Name, new RuntimeOnDisk(availableFramework, availableVersion)) };
-            }).GroupBy(x => x.Item1)
-            .Select(group => (group.Key, (IReadOnlyList<RuntimeOnDisk>)group.Select(x => x.Item2).ToList()))
-            .ToDictionary();
-
-        var rollForwardToPrerelease = RollForwardToPrereleaseFromEnv();
-
-        return desiredVersions.Select(desired =>
+        var available = env.Frameworks.SelectMany(availableFramework =>
         {
-            if (!availableRuntimes.TryGetValue(desired.Key, out var available))
-                // Nothing installed for this framework is at or above the requested version, or nothing is
-                // installed for it at all.
-                return (desired.Key, new DotnetRuntimeSelection());
+            if (!string.Equals(availableFramework.Name, name, StringComparison.Ordinal)) return [];
 
-            // hostfxr's runtime_config.cpp gives a framework reference prefer_release when the requested
-            // version is a release and DOTNET_ROLL_FORWARD_TO_PRERELEASE is not set. Such a reference
-            // searches the release versions on their own first and only falls back to the whole list when
-            // that finds nothing, which is what stops an installed preview displacing a release.
-            if (!desired.Value.ParsedVersion.IsPrerelease && !rollForwardToPrerelease)
-            {
-                var releaseOnly = available.Where(r => !r.InstalledVersion.IsPrerelease).ToList();
-                var releaseMatch = SearchForBestFrameworkMatch(rollForward, desired.Value, releaseOnly);
-                if (releaseMatch != null)
-                    return (desired.Key, new DotnetRuntimeSelection(releaseMatch.Installed));
-            }
+            // hostfxr skips an installed framework whose version string it cannot parse, rather than
+            // failing: fx_resolver.cpp pushes onto its version_list only when fx_ver_t::parse succeeds.
+            // So one unrecognisable directory name does not make every lookup fail.
+            var availableVersion = FxVersion.ParseOrNull(availableFramework.Version);
+            if (availableVersion is null) return [];
 
-            var match = SearchForBestFrameworkMatch(rollForward, desired.Value, available);
-            return (desired.Key,
-                match == null ? new DotnetRuntimeSelection() : new DotnetRuntimeSelection(match.Installed));
-        }).ToDictionary();
+            // It's never desired to roll *backward*.
+            if (availableVersion < desired.ParsedVersion) return [];
+
+            return new List<RuntimeOnDisk> { new(availableFramework, availableVersion) };
+        }).ToList();
+
+        if (preferRelease)
+        {
+            var releaseOnly = available.Where(r => !r.InstalledVersion.IsPrerelease).ToList();
+            var releaseMatch = SearchForBestFrameworkMatch(rollForward, desired, releaseOnly);
+            if (releaseMatch != null) return releaseMatch.Installed;
+        }
+
+        return SearchForBestFrameworkMatch(rollForward, desired, available)?.Installed;
     }
 
     /// <summary>
@@ -223,7 +222,7 @@ public static class DotnetRuntime
     ///     We use a case-insensitive comparsion unconditionally, so on a case-sensitive filesystem,
     ///     we will fail to distinguish versions that hostfxr does distinguish.
     /// </remarks>
-    private static DotnetRuntimeSelection ExactDirectoryFor(string name, RequestedFramework desired,
+    private static DotnetEnvironmentFrameworkInfo? ExactDirectoryFor(string name, RequestedFramework desired,
         DotnetEnvironmentInfo env)
     {
         DotnetEnvironmentFrameworkInfo? caseVariant = null;
@@ -233,14 +232,14 @@ public static class DotnetRuntime
             if (!string.Equals(candidate.Name, name, StringComparison.Ordinal)) continue;
 
             if (string.Equals(candidate.Version, desired.Version, StringComparison.Ordinal))
-                return new DotnetRuntimeSelection(candidate);
+                return candidate;
 
             if (caseVariant is null
                 && string.Equals(candidate.Version, desired.Version, StringComparison.OrdinalIgnoreCase))
                 caseVariant = candidate;
         }
 
-        return caseVariant is null ? new DotnetRuntimeSelection() : new DotnetRuntimeSelection(caseVariant);
+        return caseVariant;
     }
 
     /// <summary>
@@ -457,14 +456,6 @@ public static class DotnetRuntime
             sdk => [sdk.Path],
             () => []
         )).Prepend(dllParentDir.FullName).ToList();
-    }
-
-    /// <summary>
-    ///     Not yet implemented.
-    /// </summary>
-    public static IReadOnlyList<ResolvedFramework> ResolveFrameworksForDll(string dllPath, string? dotnet = null)
-    {
-        throw new NotImplementedException();
     }
 
     private record RuntimeOnDisk(

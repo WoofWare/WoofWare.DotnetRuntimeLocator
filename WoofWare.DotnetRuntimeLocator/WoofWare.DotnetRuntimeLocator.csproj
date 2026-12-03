@@ -24,6 +24,7 @@
     <Compile Include="DotnetEnvironmentInfo.cs"/>
     <Compile Include="DotnetEnvironmentSdkInfo.cs"/>
     <Compile Include="DotnetRuntime.cs" />
+    <Compile Include="FrameworkResolution.cs" />
     <Compile Include="FxVersion.cs" />
     <Compile Include="InteropStructs.cs"/>
     <Compile Include="ResolvedFramework.cs"/>
