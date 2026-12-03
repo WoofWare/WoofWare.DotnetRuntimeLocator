@@ -555,6 +555,43 @@ module TestResolveFrameworks =
                 netCore, "9.1.1", Path.Combine (netCore, "9.1.1")
             ]
 
+    /// Reconciling two references to one framework keeps a preference for releases if either has it. Here the
+    /// application asks for Microsoft.NETCore.App 9.0.0, a release, and ASP.NET Core asks for 9.0.1-rc.1. The higher
+    /// request wins, but it still searches the releases first, so it finds 9.1.0 rather than 9.0.1-rc.1.
+    [<Test>]
+    let ``a preference for releases survives reconciliation`` () =
+        let installed =
+            [
+                {
+                    Name = aspNetCore
+                    Version = "9.0.0"
+                    Config = FrameworkConfig.Present (None, [ netCore, "9.0.1-rc.1" ])
+                }
+                {
+                    Name = netCore
+                    Version = "9.0.1-rc.1"
+                    Config = FrameworkConfig.Present (None, [])
+                }
+                {
+                    Name = netCore
+                    Version = "9.1.0"
+                    Config = FrameworkConfig.Present (None, [])
+                }
+            ]
+
+        let app =
+            {
+                RollForward = None
+                Frameworks = AppFrameworks.Array [ netCore, "9.0.0" ; aspNetCore, "9.0.0" ]
+            }
+
+        agreedAnswer installed app
+        |> shouldEqual
+            [
+                aspNetCore, "9.0.0", Path.Combine (aspNetCore, "9.0.0")
+                netCore, "9.1.0", Path.Combine (netCore, "9.1.0")
+            ]
+
     /// A framework directory without a runtimeconfig is a framework with no base, not an error.
     [<Test>]
     let ``a framework without a runtimeconfig has no base`` () =
