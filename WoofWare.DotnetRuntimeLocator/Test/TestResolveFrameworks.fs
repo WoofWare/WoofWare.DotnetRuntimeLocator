@@ -1347,6 +1347,129 @@ module TestResolveFrameworks =
         let ours = resolveOurs root.Muxer root.AppDll None None
         assertAgrees host ours
 
+    /// A link whose target runs through a missing directory leads nowhere, even if a `..` follows that directory.
+    [<Test>]
+    let ``a link through a missing directory does not reach the application`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        let appDir = Path.GetDirectoryName root.AppDll
+        let sub = Path.Combine (appDir, "sub")
+        // Inside `sub`, so that collapsing the target's `..` lexically from the wrong place would find it.
+        let other = Path.Combine (sub, "other")
+        Directory.CreateDirectory other |> ignore<DirectoryInfo>
+        File.Move (root.AppDll, Path.Combine (other, "target.dll"))
+        File.Move (Path.Combine (appDir, "app.runtimeconfig.json"), Path.Combine (other, "target.runtimeconfig.json"))
+        let link = Path.Combine (sub, "app.dll")
+
+        File.CreateSymbolicLink (link, "missing/../../other/target.dll")
+        |> ignore<FileSystemInfo>
+
+        match runHost root.Muxer link None None, resolveOurs root.Muxer link None None with
+        | HostOutcome.Failed _, Error (:? FileNotFoundException) -> ()
+        | host, ours -> failwith $"expected both to find no application, got %A{host} and %A{ours}"
+
+    /// A framework's runtimeconfig which is a link to nothing does not exist to hostfxr, so the framework has no
+    /// base.
+    [<Test>]
+    let ``a framework runtimeconfig linking to nothing is absent`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        let installed =
+            [
+                {
+                    Name = netCore
+                    Version = "9.0.1"
+                    Config = FrameworkConfig.Absent
+                }
+            ]
+
+        root.PopulateRaw installed (Text.Encoding.UTF8.GetBytes config)
+
+        let fxConfig =
+            Path.Combine (Path.GetDirectoryName root.Muxer, "shared", netCore, "9.0.1", netCore + ".runtimeconfig.json")
+
+        File.CreateSymbolicLink (fxConfig, "nothing-here.json")
+        |> ignore<FileSystemInfo>
+
+        let host = runHost root.Muxer root.AppDll None None
+        let ours = resolveOurs root.Muxer root.AppDll None None
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
+
+    /// rapidjson rejects a significand too big for a double before applying the exponent which would bring it back.
+    [<Test>]
+    let ``a significand too big for a double is invalid even with a compensating exponent`` () =
+        let number = String.replicate 310 "9" + "e-10"
+
+        let config =
+            $"""{{"runtimeOptions": {{"tfm": "net8.0", "unused": %s{number}, "framework": {{"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}}}}"""
+
+        agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
+
+    /// rapidjson ends a `//` comment only at a line feed, so a lone carriage return inside one is read differently.
+    [<Test>]
+    let ``a lone carriage return is refused`` () =
+        let config =
+            "{\"runtimeOptions\": {\"tfm\": \"net8.0\", \"rollForward\": \"LatestMajor\", // c\r\"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"}\n}}"
+
+        match refusal config None with
+        | :? NotSupportedException -> ()
+        | e -> failwith $"expected NotSupportedException, got %O{e}"
+
+    /// hostfxr reads a framework name as part of a path, so a name which is a path finds whatever it leads to.
+    [<Test>]
+    let ``a framework name which is a path is refused`` () =
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "framework": {"name": "./Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        match refusal config None with
+        | :? NotSupportedException -> ()
+        | e -> failwith $"expected NotSupportedException, got %O{e}"
+
+    /// A runtimeconfig which is not UTF-8 is refused rather than crashing the reader: hostfxr's handling of it depends
+    /// on the platform.
+    [<Test>]
+    let ``a runtimeconfig which is not UTF-8 is refused`` () =
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+
+        let before =
+            Text.Encoding.UTF8.GetBytes """{"runtimeOptions": {"tfm": "net8.0", "unused": "x"""
+
+        let after =
+            Text.Encoding.UTF8.GetBytes
+                """", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        File.WriteAllBytes (
+            Path.Combine (dir.Path, "app.runtimeconfig.json"),
+            Array.concat [ before ; [| 0xFFuy |] ; after ]
+        )
+
+        match
+            withHostEnv
+                None
+                None
+                (fun () ->
+                    try
+                        Ok (DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer))
+                    with e ->
+                        Error e
+                )
+        with
+        | Error (:? NotSupportedException) -> ()
+        | other -> failwith $"expected NotSupportedException, got %A{other}"
+
     [<Test>]
     let ``a missing DLL is reported`` () =
         use dir = new TempDir ()
