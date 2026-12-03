@@ -1131,7 +1131,7 @@ module TestResolveFrameworks =
             """{"runtimeOptions": {"additionalProbingPaths": ["/nonexistent"]}}"""
         )
 
-        DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer)
+        withHostEnv None None (fun () -> DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer))
         |> Seq.length
         |> shouldBeGreaterThan 0
 
@@ -1184,11 +1184,14 @@ module TestResolveFrameworks =
         assertAgrees host ours
         outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
 
-    /// rapidjson rejects a number too big for a double wherever it is, even in a property nobody reads.
+    /// rapidjson rejects a number too big for a double wherever it is, even in a property nobody reads. This one is
+    /// spelled without an exponent; one with a large exponent is refused rather than modelled.
     [<Test>]
     let ``a number too big for a double is invalid`` () =
+        let tooBig = "1" + String.replicate 400 "0"
+
         let config =
-            """{"runtimeOptions": {"tfm": "net8.0", "unused": 1e400, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+            $"""{{"runtimeOptions": {{"tfm": "net8.0", "unused": %s{tooBig}, "framework": {{"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}}}}"""
 
         agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
         |> snd
@@ -1263,6 +1266,86 @@ module TestResolveFrameworks =
             |> ignore
         finally
             Environment.SetEnvironmentVariable (name, previous)
+
+    /// realpath fails on a path through a component which does not exist, even if a `..` follows it, and hostfxr
+    /// then reports the application missing.
+    [<Test>]
+    let ``a .. after a missing directory does not reach the application`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        let viaMissing = Path.GetDirectoryName root.AppDll + "/missing/../app.dll"
+
+        match runHost root.Muxer viaMissing None None, resolveOurs root.Muxer viaMissing None None with
+        | HostOutcome.Failed _, Error (:? FileNotFoundException) -> ()
+        | host, ours -> failwith $"expected both to find no application, got %A{host} and %A{ours}"
+
+    /// rapidjson rejects a string holding an unpaired surrogate escape, even in a property nobody reads.
+    [<Test>]
+    let ``an unpaired surrogate escape is invalid`` () =
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "unused": "\uD800", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
+
+    /// rapidjson's exponent limits are not modelled, so a number with an exponent near them is refused.
+    [<Test>]
+    let ``a number with a large exponent is refused`` () =
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "unused": 0e309, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        match refusal config None with
+        | :? NotSupportedException -> ()
+        | e -> failwith $"expected NotSupportedException, got %O{e}"
+
+    /// hostfxr takes the name after the last `/` or `\`, on every platform, to name the runtimeconfig.
+    [<Test>]
+    let ``a backslash in the DLL's name separates as hostfxr separates it`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        let appDir = Path.GetDirectoryName root.AppDll
+        let odd = Path.Combine (appDir, "pre\\app.dll")
+        File.Move (root.AppDll, odd)
+        // A runtimeconfig under the whole name too, which hostfxr does not read.
+        File.WriteAllText (
+            Path.Combine (appDir, "pre\\app.runtimeconfig.json"),
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.AspNetCore.App", "version": "9.0.0"}}}"""
+        )
+
+        let host = runHost root.Muxer odd None None
+        let ours = resolveOurs root.Muxer odd None None
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
+
+    /// On the exact path hostfxr asks only whether `<name>.deps.json` exists, and a directory of that name does.
+    [<Test>]
+    let ``Disable accepts any entry named as the deps.json`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "Disable", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.1"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+
+        let deps =
+            Path.Combine (Path.GetDirectoryName root.Muxer, "shared", netCore, "9.0.1", netCore + ".deps.json")
+
+        File.Delete deps
+        Directory.CreateDirectory deps |> ignore<DirectoryInfo>
+
+        let host = runHost root.Muxer root.AppDll None None
+        let ours = resolveOurs root.Muxer root.AppDll None None
+        assertAgrees host ours
 
     [<Test>]
     let ``a missing DLL is reported`` () =
