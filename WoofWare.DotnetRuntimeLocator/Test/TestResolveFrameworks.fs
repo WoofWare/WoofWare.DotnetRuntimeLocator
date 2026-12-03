@@ -238,6 +238,8 @@ module TestResolveFrameworks =
         /// Not JSON at all, which hostfxr reports as an invalid config.
         | Broken
         | Present of rollForward : string option * references : (string * string) list
+        /// These exact contents.
+        | Raw of string
 
     type private Installed =
         {
@@ -303,6 +305,7 @@ module TestResolveFrameworks =
         match config with
         | FrameworkConfig.Absent -> None
         | FrameworkConfig.Broken -> Some "{ this is not JSON"
+        | FrameworkConfig.Raw contents -> Some contents
         | FrameworkConfig.Present (rollForward, refs) ->
             let frameworks =
                 match refs with
@@ -355,6 +358,10 @@ module TestResolveFrameworks =
 
         /// Install exactly `installed` and write `app` as the application.
         member this.Populate (installed : Installed list) (app : App) : unit =
+            this.PopulateRaw installed (Text.Encoding.UTF8.GetBytes (appConfig app))
+
+        /// Install exactly `installed` and write an application whose runtimeconfig.json is `appConfig`.
+        member _.PopulateRaw (installed : Installed list) (appConfig : byte[]) : unit =
             for d in [ shared ; appDir ] do
                 if Directory.Exists d then
                     Directory.Delete (d, true)
@@ -371,8 +378,8 @@ module TestResolveFrameworks =
 
             // hostfxr asks only that the application exists; it fails to find libhostpolicy before it would
             // read it.
-            File.WriteAllText (this.AppDll, "not an assembly")
-            File.WriteAllText (Path.Combine (appDir, "app.runtimeconfig.json"), appConfig app)
+            File.WriteAllText (Path.Combine (appDir, "app.dll"), "not an assembly")
+            File.WriteAllBytes (Path.Combine (appDir, "app.runtimeconfig.json"), appConfig)
 
         interface IDisposable with
             member _.Dispose () = (dir :> IDisposable).Dispose ()
@@ -826,6 +833,7 @@ module TestResolveFrameworks =
     let private refusal (config : string) (rollForwardOnNoCandidate : string option) : exn =
         use dir = new TempDir ()
         let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
         File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), config)
         let name = "DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX"
         let previous = Environment.GetEnvironmentVariable name
@@ -858,15 +866,229 @@ module TestResolveFrameworks =
         | :? NotSupportedException -> ()
         | e -> failwith $"expected NotSupportedException, got %O{e}"
 
-    /// hostfxr reads runtimeconfig property names case-sensitively, so it ignores a property spelled in another
-    /// case, while this library's reader would take it. Such a file is refused.
-    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "Framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""")>]
-    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "RollForward": "Major", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""")>]
-    [<TestCase("""{"RuntimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""")>]
-    let ``a property spelled in another case is refused`` (config : string) =
-        match refusal config None with
-        | :? NotSupportedException -> ()
-        | e -> failwith $"expected NotSupportedException, got %O{e}"
+    /// Microsoft.NETCore.App 8.0.1 and 9.0.1, and Microsoft.AspNetCore.App 9.0.1 on the latter: an installation
+    /// in which a misread roll-forward policy picks a different version.
+    let private twoMajors : Installed list =
+        {
+            Name = netCore
+            Version = "8.0.1"
+            Config = FrameworkConfig.Present (None, [])
+        }
+        :: realisticPair [ "9.0.1" ]
+
+    /// Check `ResolveFrameworksForDll` against hostfxr for an application whose runtimeconfig.json holds exactly
+    /// `appConfig`, over `installed`, with DOTNET_ROLL_FORWARD set as given.
+    let private agreesForRawConfig
+        (installed : Installed list)
+        (appConfig : byte[])
+        (rollForward : string option)
+        : HostOutcome * Result<Found list, exn>
+        =
+        use root = new FakeRoot ()
+        root.PopulateRaw installed appConfig
+        let host = runHost root.Muxer root.AppDll rollForward None
+        let ours = resolveOurs root.Muxer root.AppDll rollForward None
+        assertAgrees host ours
+        host, ours
+
+    /// The names of the frameworks resolved, or the exception's type.
+    let private outcomeOf (ours : Result<Found list, exn>) : Choice<string list, Type> =
+        match ours with
+        | Ok resolved ->
+            resolved
+            |> List.map (fun (name, version, _) -> $"%s{name} %s{version}")
+            |> Choice1Of2
+        | Error e -> Choice2Of2 (e.GetType ())
+
+    /// hostfxr reads a runtimeconfig with rapidjson, not as `DeserializeRuntimeConfig` does: property names are
+    /// case-sensitive, of two equal names the first counts, comments are allowed, anything after the first value is
+    /// ignored, and `rollForward` must be exactly a policy name. Each has a `tfm`, so that hostfxr's not requiring one
+    /// (which `a framework's runtimeconfig needs no tfm` pins) decides none of them. Each case states what hostfxr
+    /// makes of one such file.
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "Framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "",
+               TestName = "a property in another case is ignored, here leaving the application self-contained")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "RollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "Microsoft.NETCore.App 8.0.1",
+               TestName = "a rollForward in another case is ignored")>]
+    [<TestCase("""{"RuntimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "InvalidDataException",
+               TestName = "a runtimeOptions in another case is not runtimeOptions")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "rollForward": "Minor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "Microsoft.NETCore.App 9.0.1",
+               TestName = "of two equal property names the first counts")>]
+    [<TestCase("""/* lead */ {"runtimeOptions": { // a comment
+"tfm": "net8.0",
+"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "Microsoft.NETCore.App 8.0.1",
+               TestName = "comments are allowed")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}} and then anything""",
+               "Microsoft.NETCore.App 8.0.1",
+               TestName = "anything after the first value is ignored")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "rollForward": " Major ", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "InvalidDataException",
+               TestName = "a rollForward which is not exactly a policy name is invalid")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "rollForward": "latestMAJOR", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "Microsoft.NETCore.App 9.0.1",
+               TestName = "a rollForward is a policy name in any case")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "frameworks": [], "includedFrameworks": []}}""",
+               "InvalidDataException",
+               TestName = "frameworks and includedFrameworks together are invalid, even empty")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "additionalProbingPaths": 42, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "InvalidDataException",
+               TestName = "an additionalProbingPaths which is neither a string nor an array is invalid")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "includedFrameworks": [{"Name": "Microsoft.NETCore.App", "version": "8.0.0"}]}}""",
+               "InvalidDataException",
+               TestName = "an included framework without a name is invalid")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "frameworks": [{"name": "Microsoft.AspNetCore.App", "version": "9.0.0"}, {"name": "Microsoft.AspNetCore.App", "version": "9.0.0"}]}}""",
+               "InvalidDataException",
+               TestName = "a framework named twice is invalid")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "frameworks": []}}""",
+               "",
+               TestName = "an empty frameworks array resolves nothing")>]
+    [<TestCase("""{"runtimeOptions": null}""", "", TestName = "a null runtimeOptions resolves nothing")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "frameworks": [{"name": "Microsoft.AspNetCore.App", "version": "9.0.0"}, {"name": "Microsoft.NETCore.App", "version": "9.0.1", "rollForward2": "x"}]}}""",
+               "Microsoft.AspNetCore.App 9.0.1,Microsoft.NETCore.App 9.0.1",
+               TestName = "an unknown property is ignored")>]
+    let ``a runtimeconfig is read as hostfxr reads it`` (config : string, expected : string) =
+        let _, ours = agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
+
+        let expected =
+            match expected with
+            | "" -> Choice1Of2 []
+            | "InvalidDataException" -> Choice2Of2 typeof<InvalidDataException>
+            | names -> Choice1Of2 (List.ofArray (names.Split ','))
+
+        outcomeOf ours |> shouldEqual expected
+
+    /// hostfxr reads a runtimeconfig as UTF-8 bytes, skipping a UTF-8 byte-order mark; it does not detect UTF-16.
+    [<Test>]
+    let ``a runtimeconfig is read as UTF-8`` () =
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        let withUtf8Bom =
+            Array.append [| 0xEFuy ; 0xBBuy ; 0xBFuy |] (Text.Encoding.UTF8.GetBytes config)
+
+        agreesForRawConfig twoMajors withUtf8Bom None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 8.0.1" ])
+
+        let utf16 = Text.UnicodeEncoding(false, true).GetPreamble ()
+        let withUtf16Bom = Array.append utf16 (Text.Encoding.Unicode.GetBytes config)
+
+        agreesForRawConfig twoMajors withUtf16Bom None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
+
+    /// A framework's runtimeconfig without a `tfm` is as good as one with.
+    [<Test>]
+    let ``a framework's runtimeconfig needs no tfm`` () =
+        let installed =
+            [
+                {
+                    Name = netCore
+                    Version = "9.0.1"
+                    Config = FrameworkConfig.Raw """{"runtimeOptions": {}}"""
+                }
+                {
+                    Name = aspNetCore
+                    Version = "9.0.1"
+                    Config =
+                        FrameworkConfig.Raw
+                            """{"runtimeOptions": {"rollForward": "LatestPatch", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.1"}}}"""
+                }
+            ]
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.AspNetCore.App", "version": "9.0.0"}}}"""
+
+        agreesForRawConfig installed (Text.Encoding.UTF8.GetBytes config) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [ "Microsoft.AspNetCore.App 9.0.1" ; "Microsoft.NETCore.App 9.0.1" ])
+
+    /// hostfxr refuses to launch when DOTNET_ROLL_FORWARD is not a policy name, reporting the runtimeconfig as
+    /// invalid.
+    [<Test>]
+    let ``a DOTNET_ROLL_FORWARD which is not a policy name is invalid`` () =
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) (Some "Majorly")
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
+
+    /// With Disable, hostfxr asks the filesystem for the directory the requested version names. A request differing
+    /// from the installed version only in case finds it on a case-insensitive filesystem and not on a case-sensitive
+    /// one; either way, our answer must be hostfxr's.
+    [<Test>]
+    let ``Disable finds a version spelled in another case exactly when the filesystem does`` () =
+        let installed =
+            [
+                {
+                    Name = netCore
+                    Version = "9.0.0-rc.1"
+                    Config = FrameworkConfig.Present (None, [])
+                }
+            ]
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "Disable", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0-RC.1"}}}"""
+
+        agreesForRawConfig installed (Text.Encoding.UTF8.GetBytes config) None |> ignore
+
+    /// hostfxr reads only the runtimeconfigs of the frameworks it reaches, so one it cannot read does not matter if
+    /// it is never reached.
+    [<Test>]
+    let ``an unreadable runtimeconfig of a framework not reached does not matter`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+
+        let unreadable =
+            Path.Combine (
+                Path.GetDirectoryName root.Muxer,
+                "shared",
+                aspNetCore,
+                "9.0.1",
+                aspNetCore + ".runtimeconfig.json"
+            )
+
+        File.SetUnixFileMode (unreadable, UnixFileMode.None)
+
+        try
+            let host = runHost root.Muxer root.AppDll None None
+            let ours = resolveOurs root.Muxer root.AppDll None None
+            assertAgrees host ours
+            outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
+        finally
+            File.SetUnixFileMode (unreadable, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+
+    /// hostfxr takes the application's realpath, and reads the runtimeconfig beside the file a symbolic link names,
+    /// under that file's name.
+    [<Test>]
+    let ``a symbolic link to the DLL is followed`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        use elsewhere = new TempDir ()
+        let link = Path.Combine (elsewhere.Path, "alias.dll")
+        File.CreateSymbolicLink (link, root.AppDll) |> ignore<FileSystemInfo>
+
+        let host = runHost root.Muxer link None None
+        let ours = resolveOurs root.Muxer link None None
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
 
     [<Test>]
     let ``DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX is refused`` () =
@@ -880,6 +1102,7 @@ module TestResolveFrameworks =
     let ``a runtimeconfig.dev.json which affects resolution is refused`` () =
         use dir = new TempDir ()
         let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
         File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), netCoreReference)
 
         File.WriteAllText (
@@ -903,8 +1126,36 @@ module TestResolveFrameworks =
         |> shouldBeGreaterThan 0
 
     [<Test>]
+    let ``a missing DLL is reported`` () =
+        use dir = new TempDir ()
+        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), netCoreReference)
+
+        Assert.Throws<FileNotFoundException> (fun () ->
+            DotnetRuntime.ResolveFrameworksForDll (Path.Combine (dir.Path, "app.dll"), realMuxer)
+            |> ignore
+        )
+        |> ignore
+
+    /// hostfxr reads a runtimeconfig.dev.json with the same reader, comments and all, and takes the first of two
+    /// equal property names.
+    [<TestCase("""{"runtimeOptions": { /* a comment */ "rollForward": "LatestMajor"}}""")>]
+    [<TestCase("""{"runtimeOptions": {"rollForward": "LatestMajor"}, "runtimeOptions": {}}""")>]
+    let ``a runtimeconfig.dev.json is read as hostfxr reads it`` (devConfig : string) =
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), netCoreReference)
+        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.dev.json"), devConfig)
+
+        Assert.Throws<NotSupportedException> (fun () ->
+            DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer) |> ignore
+        )
+        |> ignore
+
+    [<Test>]
     let ``a missing runtimeconfig is reported`` () =
         use dir = new TempDir ()
+        File.WriteAllText (Path.Combine (dir.Path, "app.dll"), "not an assembly")
 
         Assert.Throws<FileNotFoundException> (fun () ->
             DotnetRuntime.ResolveFrameworksForDll (Path.Combine (dir.Path, "app.dll"), realMuxer)
