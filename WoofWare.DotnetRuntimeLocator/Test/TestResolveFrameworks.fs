@@ -496,6 +496,44 @@ module TestResolveFrameworks =
                 netCore, "9.0.4", Path.Combine (netCore, "9.0.4")
             ]
 
+    /// hostfxr carries a "roll to highest" policy (LatestMinor, LatestMajor) from the reference which resolved a
+    /// framework into every reference that framework's runtimeconfig makes. Here ASP.NET Core asks for
+    /// Microsoft.NETCore.App 9.0.0 under the default policy, Minor, which alone would pick 9.0.1; carrying the
+    /// application's LatestMajor makes it LatestMinor, which picks 9.1.1.
+    [<Test>]
+    let ``a roll-to-highest policy carries into a framework's base`` () =
+        let installed =
+            [
+                {
+                    Name = aspNetCore
+                    Version = "9.0.1"
+                    Config = FrameworkConfig.Present (None, [ netCore, "9.0.0" ])
+                }
+                {
+                    Name = netCore
+                    Version = "9.0.1"
+                    Config = FrameworkConfig.Present (None, [])
+                }
+                {
+                    Name = netCore
+                    Version = "9.1.1"
+                    Config = FrameworkConfig.Present (None, [])
+                }
+            ]
+
+        let app =
+            {
+                RollForward = Some "LatestMajor"
+                Frameworks = AppFrameworks.Single (aspNetCore, "9.0.0")
+            }
+
+        agreedAnswer installed app
+        |> shouldEqual
+            [
+                aspNetCore, "9.0.1", Path.Combine (aspNetCore, "9.0.1")
+                netCore, "9.1.1", Path.Combine (netCore, "9.1.1")
+            ]
+
     /// A framework directory without a runtimeconfig is a framework with no base, not an error.
     [<Test>]
     let ``a framework without a runtimeconfig has no base`` () =
