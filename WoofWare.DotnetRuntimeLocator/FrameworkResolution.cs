@@ -337,30 +337,34 @@ public static partial class DotnetRuntime
         document = null;
         failure = null;
 
-        // hostfxr asks realpath whether the file exists, which a directory also satisfies; then it fails to read it.
-        if (Directory.Exists(path))
+        // hostfxr asks realpath whether the file exists, and reads any failure (a link to nothing, a link loop) as the
+        // file not existing. realpath follows a link's `..` from the link's target; .NET's ResolveLinkTarget collapses
+        // it lexically, so the path is resolved here as realpath resolves it. Windows has no such links to follow.
+        string? real;
+        try
+        {
+            real = OperatingSystem.IsWindows() ? Path.GetFullPath(path) : RealPath(path);
+        }
+        catch (IOException)
+        {
+            real = null;
+        }
+
+        if (real is null) return true;
+
+        // A directory satisfies realpath; then hostfxr fails to read it.
+        if (Directory.Exists(real))
         {
             failure = $"hostfxr cannot read {path}, which is a directory.";
             return false;
         }
 
-        if (!File.Exists(path)) return true;
-
-        // hostfxr asks realpath, which fails with ENOENT on a link to nothing: such a file does not exist to hostfxr.
-        try
-        {
-            if (new FileInfo(path).ResolveLinkTarget(true) is { Exists: false }) return true;
-        }
-        catch (IOException)
-        {
-            // A link loop, on which realpath also fails; hostfxr reads any failure there as the file not existing.
-            return true;
-        }
+        if (!File.Exists(real)) return true;
 
         byte[] bytes;
         try
         {
-            bytes = File.ReadAllBytes(path);
+            bytes = File.ReadAllBytes(real);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
