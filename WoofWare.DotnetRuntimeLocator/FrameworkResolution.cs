@@ -102,7 +102,7 @@ public static partial class DotnetRuntime
         // last extension (get_runtime_config_paths_from_app), whatever that extension is. The realpath comes first:
         // .NET's own file APIs collapse `..` without regard to links.
         var app = OperatingSystem.IsWindows() ? Path.GetFullPath(dllPath) : RealPath(dllPath);
-        if (!File.Exists(app))
+        if (app is null || !File.Exists(app))
             throw new FileNotFoundException($"ResolveFrameworksForDll requires the DLL to exist: {dllPath}", dllPath);
 
         var appDirectory = Path.GetDirectoryName(app) ??
@@ -159,24 +159,24 @@ public static partial class DotnetRuntime
 
     /// <summary>
     ///     <paramref name="path" /> with every symbolic link in it resolved, as C's <c>realpath</c> resolves it: a
-    ///     <c>..</c> steps up from wherever the components before it, links resolved, led.
+    ///     <c>..</c> steps up from wherever the components before it, links resolved, led. Null where realpath fails
+    ///     because the path runs through something which is not a directory.
     /// </summary>
-    private static string RealPath(string path)
+    private static string? RealPath(string path)
     {
         var absolute = Path.IsPathRooted(path) ? path : Path.Combine(Environment.CurrentDirectory, path);
         return Resolve("/", absolute.Split('/', StringSplitOptions.RemoveEmptyEntries), 0);
 
         // `resolved` is a directory with no links in it; resolve `components` on top of it.
-        static string Resolve(string resolved, IReadOnlyList<string> components, int depth)
+        static string? Resolve(string resolved, IReadOnlyList<string> components, int depth)
         {
             // realpath gives up on a link loop (ELOOP); so does this.
             if (depth > 40) throw new IOException($"Too many levels of symbolic links resolving {string.Join('/', components)}");
 
             foreach (var component in components)
             {
-                // realpath fails on a path through something which is not a directory; File.Exists afterwards then
-                // reports the application missing, as hostfxr does.
-                if (!Directory.Exists(resolved)) return Path.Combine(resolved, string.Join('/', components));
+                // realpath fails on a path through something which is not a directory.
+                if (!Directory.Exists(resolved)) return null;
 
                 if (component == ".") continue;
 
@@ -194,9 +194,11 @@ public static partial class DotnetRuntime
                     continue;
                 }
 
-                resolved = target.StartsWith('/')
+                var followed = target.StartsWith('/')
                     ? Resolve("/", target.Split('/', StringSplitOptions.RemoveEmptyEntries), depth + 1)
                     : Resolve(resolved, target.Split('/', StringSplitOptions.RemoveEmptyEntries), depth + 1);
+                if (followed is null) return null;
+                resolved = followed;
             }
 
             return resolved;
@@ -344,6 +346,17 @@ public static partial class DotnetRuntime
 
         if (!File.Exists(path)) return true;
 
+        // hostfxr asks realpath, which fails with ENOENT on a link to nothing: such a file does not exist to hostfxr.
+        try
+        {
+            if (new FileInfo(path).ResolveLinkTarget(true) is { Exists: false }) return true;
+        }
+        catch (IOException)
+        {
+            // A link loop, on which realpath also fails; hostfxr reads any failure there as the file not existing.
+            return true;
+        }
+
         byte[] bytes;
         try
         {
@@ -356,6 +369,31 @@ public static partial class DotnetRuntime
         }
 
         var start = bytes is [0xEF, 0xBB, 0xBF, ..] ? 3 : 0;
+
+        // rapidjson on Unix does not check that the bytes are UTF-8, and on Windows converts them to UTF-16, where
+        // System.Text.Json refuses to decode a string which is not UTF-8. Neither behaviour is modelled, except where
+        // the very first token is not UTF-8, which both readers reject (a UTF-16 file, for instance).
+        var invalidUtf8 = FirstInvalidUtf8(bytes, start);
+        if (invalidUtf8 >= 0)
+        {
+            var firstToken = start;
+            while (firstToken < bytes.Length && bytes[firstToken] is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r')
+                firstToken++;
+
+            if (invalidUtf8 != firstToken)
+                throw new NotSupportedException(
+                    $"The file {path} is not UTF-8. hostfxr's handling of that depends on the platform, and this library does not model it.");
+
+            failure = $"hostfxr cannot parse {path} as JSON: it does not begin with a JSON value.";
+            return false;
+        }
+
+        // rapidjson ends a `//` comment only at a line feed, where System.Text.Json also ends it at a lone carriage
+        // return. A lone carriage return can only be whitespace or inside a comment, so refusing every one is safe.
+        for (var i = start; i < bytes.Length; i++)
+            if (bytes[i] == (byte)'\r' && (i + 1 == bytes.Length || bytes[i + 1] != (byte)'\n'))
+                throw new NotSupportedException(
+                    $"The file {path} holds a carriage return not followed by a line feed, which rapidjson and System.Text.Json read differently inside a comment.");
         var reader = new Utf8JsonReader(bytes.AsSpan(start),
             // rapidjson sets no depth limit.
             new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip, MaxDepth = int.MaxValue });
@@ -391,6 +429,23 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
+    ///     The index of the first byte of <paramref name="bytes" /> from <paramref name="start" /> which is not part of
+    ///     well-formed UTF-8, or -1.
+    /// </summary>
+    private static int FirstInvalidUtf8(byte[] bytes, int start)
+    {
+        var span = bytes.AsSpan(start);
+        while (!span.IsEmpty)
+        {
+            var status = System.Text.Rune.DecodeFromUtf8(span, out _, out var consumed);
+            if (status != System.Buffers.OperationStatus.Done) return bytes.Length - span.Length;
+            span = span.Slice(consumed);
+        }
+
+        return -1;
+    }
+
+    /// <summary>
     ///     Why rapidjson would reject <paramref name="element" />, which System.Text.Json accepted, or null: a number
     ///     too big for a double, or a string (or property name) holding an unpaired surrogate escape.
     /// </summary>
@@ -411,13 +466,13 @@ public static partial class DotnetRuntime
                 case JsonValueKind.Object:
                     foreach (var property in next.EnumerateObject())
                     {
-                        if (HasUnpairedSurrogate(property)) return "a property name is not valid UTF-16.";
+                        if (HasUnpairedSurrogate(property)) return "a property name holds an unpaired surrogate escape.";
                         pending.Push(property.Value);
                     }
 
                     break;
                 case JsonValueKind.String:
-                    if (HasUnpairedSurrogate(next)) return $"the string {next.GetRawText()} is not valid UTF-16.";
+                    if (HasUnpairedSurrogate(next)) return "a string holds an unpaired surrogate escape.";
                     break;
                 case JsonValueKind.Array:
                     foreach (var item in next.EnumerateArray()) pending.Push(item);
@@ -429,10 +484,15 @@ public static partial class DotnetRuntime
                     if (exponentDigits.Length > 3 || (exponentDigits.Length == 3 && int.Parse(exponentDigits) >= 300))
                         throw new NotSupportedException(
                             $"The number {raw} has an exponent large enough that rapidjson's exponent limits, which this library does not model, decide whether hostfxr accepts it.");
+                    // rapidjson rejects a significand too big for a double before it applies any exponent.
+                    var significandEnd = raw.IndexOfAny(['.', 'e', 'E']);
+                    var significand = significandEnd < 0 ? raw : raw.Substring(0, significandEnd);
                     if (!double.TryParse(raw, System.Globalization.NumberStyles.Float,
                             System.Globalization.CultureInfo.InvariantCulture, out var value)
-                        || double.IsInfinity(value))
-                        return raw;
+                        || double.IsInfinity(value)
+                        || double.IsInfinity(double.Parse(significand, System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture)))
+                        return $"the number {raw} is too big for a double.";
                     break;
             }
         }
@@ -637,6 +697,10 @@ public static partial class DotnetRuntime
                 new ConfigForResolution.Invalid($"The runtimeconfig at {path} has a framework reference with no `name`."));
         if (name.ValueKind != JsonValueKind.String) return (null, undefined("a framework name which is not a string"));
         if (name.GetString()!.Contains('\0')) return (null, undefined("a framework name holding NUL"));
+        // hostfxr puts the name into a path, so a name which is itself a path finds whatever directory it leads to.
+        if (name.GetString()!.IndexOfAny(['/', '\\']) >= 0 || name.GetString() is "." or "..")
+            return (null, new ConfigForResolution.Unsupported(
+                $"The runtimeconfig at {path} names the framework '{name.GetString()}', which hostfxr reads as a path, and this library does not model that."));
 
         if (FirstMember(element, "version") is not { } version)
             return (null, new ConfigForResolution.Invalid(
