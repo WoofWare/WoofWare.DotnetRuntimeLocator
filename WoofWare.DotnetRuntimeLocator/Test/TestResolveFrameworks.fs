@@ -1524,6 +1524,39 @@ module TestResolveFrameworks =
         outcomeOf ours
         |> shouldEqual (Choice1Of2 [ "Microsoft.AspNetCore.App 9.0.1" ; "Microsoft.NETCore.App 9.0.1" ])
 
+    /// rapidjson continues a `//` comment past U+2028 and U+2029 to the line feed, where System.Text.Json fails on
+    /// them. hostfxr accepts such a file, so it must be refused, not reported invalid.
+    [<TestCase("\u2028")>]
+    [<TestCase("\u2029")>]
+    let ``a line or paragraph separator in a comment is refused`` (separator : string) =
+        use root = new FakeRoot ()
+
+        let config =
+            "{\"runtimeOptions\": {\"tfm\": \"net8.0\", // a comment"
+            + separator
+            + " still the comment\n\"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"9.0.0\"}}}"
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+
+        match runHost root.Muxer root.AppDll None None, resolveOurs root.Muxer root.AppDll None None with
+        | HostOutcome.Resolved (_ :: _), Error (:? NotSupportedException) -> ()
+        | host, ours -> failwith $"expected hostfxr to resolve and us to refuse, got %A{host} and %A{ours}"
+
+    /// hostfxr stops reading after the first value, so bytes after it, however malformed, do not matter.
+    [<TestCase(0xFF)>]
+    [<TestCase(0x0D)>]
+    let ``bytes after the first value do not matter`` (trailing : int) =
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        let bytes =
+            Array.append (Text.Encoding.UTF8.GetBytes config) [| byte trailing ; byte ' ' |]
+
+        agreesForRawConfig twoMajors bytes None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 8.0.1" ])
+
     [<Test>]
     let ``a missing DLL is reported`` () =
         use dir = new TempDir ()
