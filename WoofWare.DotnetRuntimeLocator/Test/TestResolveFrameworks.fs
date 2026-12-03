@@ -1470,6 +1470,56 @@ module TestResolveFrameworks =
         | Error (:? NotSupportedException) -> ()
         | other -> failwith $"expected NotSupportedException, got %A{other}"
 
+    /// hostfxr finds a runtimeconfig through realpath, which follows a link's `..` from the link's target rather
+    /// than collapsing it lexically. Here ASP.NET Core's runtimeconfig is a link to `link/../config.json`, where
+    /// `link` leads to `one/two`, so the file is `one/config.json`; reading it as absent would drop the base framework.
+    [<Test>]
+    let ``a runtimeconfig reached through a link and .. is found`` () =
+        use root = new FakeRoot ()
+
+        let installed =
+            [
+                {
+                    Name = netCore
+                    Version = "9.0.1"
+                    Config = FrameworkConfig.Present (None, [])
+                }
+                {
+                    Name = aspNetCore
+                    Version = "9.0.1"
+                    Config = FrameworkConfig.Absent
+                }
+            ]
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.AspNetCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw installed (Text.Encoding.UTF8.GetBytes config)
+
+        let fxDir =
+            Path.Combine (Path.GetDirectoryName root.Muxer, "shared", aspNetCore, "9.0.1")
+
+        Directory.CreateDirectory (Path.Combine (fxDir, "one", "two"))
+        |> ignore<DirectoryInfo>
+
+        File.WriteAllText (
+            Path.Combine (fxDir, "one", "config.json"),
+            """{"runtimeOptions": {"rollForward": "LatestPatch", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.1"}}}"""
+        )
+
+        Directory.CreateSymbolicLink (Path.Combine (fxDir, "link"), "one/two")
+        |> ignore<FileSystemInfo>
+
+        File.CreateSymbolicLink (Path.Combine (fxDir, aspNetCore + ".runtimeconfig.json"), "link/../config.json")
+        |> ignore<FileSystemInfo>
+
+        let host = runHost root.Muxer root.AppDll None None
+        let ours = resolveOurs root.Muxer root.AppDll None None
+        assertAgrees host ours
+
+        outcomeOf ours
+        |> shouldEqual (Choice1Of2 [ "Microsoft.AspNetCore.App 9.0.1" ; "Microsoft.NETCore.App 9.0.1" ])
+
     [<Test>]
     let ``a missing DLL is reported`` () =
         use dir = new TempDir ()
