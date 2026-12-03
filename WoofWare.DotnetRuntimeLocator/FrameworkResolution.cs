@@ -107,8 +107,7 @@ public static partial class DotnetRuntime
 
         var appDirectory = Path.GetDirectoryName(app) ??
                            throw new ArgumentException($"dll path {dllPath} had no parent");
-        var configFilePath = Path.Combine(appDirectory,
-            $"{Path.GetFileNameWithoutExtension(app)}.runtimeconfig.json");
+        var configFilePath = Path.Combine(appDirectory, $"{FileNameWithoutExtension(app)}.runtimeconfig.json");
 
         // hostfxr's pal::getenv reports an empty variable as unset.
         if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX")))
@@ -148,6 +147,17 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
+    ///     hostfxr's <c>get_filename_without_ext</c>: the name after the last <c>/</c> or <c>\</c> (on every
+    ///     platform), less anything from its last <c>.</c>.
+    /// </summary>
+    private static string FileNameWithoutExtension(string path)
+    {
+        var start = path.LastIndexOfAny(['/', '\\']) + 1;
+        var dot = path.LastIndexOf('.');
+        return dot < start ? path.Substring(start) : path.Substring(start, dot - start);
+    }
+
+    /// <summary>
     ///     <paramref name="path" /> with every symbolic link in it resolved, as C's <c>realpath</c> resolves it: a
     ///     <c>..</c> steps up from wherever the components before it, links resolved, led.
     /// </summary>
@@ -164,6 +174,10 @@ public static partial class DotnetRuntime
 
             foreach (var component in components)
             {
+                // realpath fails on a path through something which is not a directory; File.Exists afterwards then
+                // reports the application missing, as hostfxr does.
+                if (!Directory.Exists(resolved)) return Path.Combine(resolved, string.Join('/', components));
+
                 if (component == ".") continue;
 
                 if (component == "..")
@@ -269,7 +283,9 @@ public static partial class DotnetRuntime
         // the result if it holds the framework's deps.json. The installed version matched that spelling ignoring case,
         // so whether the directory exists under the requested spelling is the filesystem's call.
         var directory = Path.Combine(installed.Path, reference.Requested.Version);
-        if (!File.Exists(Path.Combine(directory, $"{reference.Name}.deps.json"))) return null;
+        // hostfxr's file_exists_in_dir asks access(F_OK), which a directory also satisfies.
+        var depsFile = Path.Combine(directory, $"{reference.Name}.deps.json");
+        if (!File.Exists(depsFile) && !Directory.Exists(depsFile)) return null;
         return (new ResolvedFramework(reference.Name, reference.Requested.Version, directory), installed);
     }
 
@@ -363,10 +379,10 @@ public static partial class DotnetRuntime
             return false;
         }
 
-        if (FirstNumberTooBig(parsed.RootElement) is { } tooBig)
+        if (FirstRapidJsonError(parsed.RootElement) is { } error)
         {
             parsed.Dispose();
-            failure = $"hostfxr cannot parse {path} as JSON: the number {tooBig} is too big for a double.";
+            failure = $"hostfxr cannot parse {path} as JSON: {error}";
             return false;
         }
 
@@ -375,9 +391,14 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
-    ///     The first number in <paramref name="element" /> which rapidjson rejects as too big for a double, or null.
+    ///     Why rapidjson would reject <paramref name="element" />, which System.Text.Json accepted, or null: a number
+    ///     too big for a double, or a string (or property name) holding an unpaired surrogate escape.
     /// </summary>
-    private static string? FirstNumberTooBig(JsonElement element)
+    /// <exception cref="NotSupportedException">
+    ///     A number has an exponent large enough that rapidjson's own exponent limits, which are not modelled, may
+    ///     decide.
+    /// </exception>
+    private static string? FirstRapidJsonError(JsonElement element)
     {
         // An explicit stack, so that a deeply nested file cannot exhaust ours.
         var pending = new Stack<JsonElement>();
@@ -388,13 +409,26 @@ public static partial class DotnetRuntime
             switch (next.ValueKind)
             {
                 case JsonValueKind.Object:
-                    foreach (var property in next.EnumerateObject()) pending.Push(property.Value);
+                    foreach (var property in next.EnumerateObject())
+                    {
+                        if (HasUnpairedSurrogate(property)) return "a property name is not valid UTF-16.";
+                        pending.Push(property.Value);
+                    }
+
+                    break;
+                case JsonValueKind.String:
+                    if (HasUnpairedSurrogate(next)) return $"the string {next.GetRawText()} is not valid UTF-16.";
                     break;
                 case JsonValueKind.Array:
                     foreach (var item in next.EnumerateArray()) pending.Push(item);
                     break;
                 case JsonValueKind.Number:
                     var raw = next.GetRawText();
+                    var exponent = raw.IndexOfAny(['e', 'E']);
+                    var exponentDigits = exponent < 0 ? "" : raw.Substring(exponent + 1).TrimStart('+', '-').TrimStart('0');
+                    if (exponentDigits.Length > 3 || (exponentDigits.Length == 3 && int.Parse(exponentDigits) >= 300))
+                        throw new NotSupportedException(
+                            $"The number {raw} has an exponent large enough that rapidjson's exponent limits, which this library does not model, decide whether hostfxr accepts it.");
                     if (!double.TryParse(raw, System.Globalization.NumberStyles.Float,
                             System.Globalization.CultureInfo.InvariantCulture, out var value)
                         || double.IsInfinity(value))
@@ -404,6 +438,53 @@ public static partial class DotnetRuntime
         }
 
         return null;
+    }
+
+    /// <summary>
+    ///     Whether the string <paramref name="element" /> holds a surrogate escape without its pair.
+    /// </summary>
+    private static bool HasUnpairedSurrogate(JsonElement element)
+    {
+        try
+        {
+            return HasUnpairedSurrogate(element.GetString()!);
+        }
+        catch (InvalidOperationException)
+        {
+            // System.Text.Json refuses to decode an unpaired surrogate escape at all.
+            return true;
+        }
+    }
+
+    /// <summary>
+    ///     Whether the name of <paramref name="property" /> holds a surrogate escape without its pair.
+    /// </summary>
+    private static bool HasUnpairedSurrogate(JsonProperty property)
+    {
+        try
+        {
+            return HasUnpairedSurrogate(property.Name);
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+    }
+
+    private static bool HasUnpairedSurrogate(string s)
+    {
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+            {
+                i++;
+                continue;
+            }
+
+            if (char.IsSurrogate(s[i])) return true;
+        }
+
+        return false;
     }
 
     /// <summary>
