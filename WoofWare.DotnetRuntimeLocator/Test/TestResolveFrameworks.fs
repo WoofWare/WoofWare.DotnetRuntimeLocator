@@ -1701,6 +1701,108 @@ module TestResolveFrameworks =
         | HostOutcome.Failed _, Error (:? NotSupportedException) -> ()
         | host, ours -> failwith $"expected hostfxr to find no application and us to refuse, got %A{host} and %A{ours}"
 
+    /// The `dotnet` found without being given (here through WOOFWARE_DOTNET_LOCATOR_DOTNET_EXE) is resolved as
+    /// realpath resolves it, exactly as one given explicitly is.
+    [<Test>]
+    let ``a discovered dotnet path is resolved as an explicit one is`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        let rootDir = Path.GetDirectoryName root.Muxer
+
+        Directory.CreateDirectory (Path.Combine (rootDir, "sub"))
+        |> ignore<DirectoryInfo>
+
+        use elsewhere = new TempDir ()
+
+        Directory.CreateSymbolicLink (Path.Combine (elsewhere.Path, "current"), Path.Combine (rootDir, "sub"))
+        |> ignore<FileSystemInfo>
+
+        let viaLink = elsewhere.Path + "/current/../dotnet"
+        let host = runHost root.Muxer root.AppDll None None
+        let name = "WOOFWARE_DOTNET_LOCATOR_DOTNET_EXE"
+        let previous = Environment.GetEnvironmentVariable name
+
+        let ours =
+            try
+                Environment.SetEnvironmentVariable (name, viaLink)
+
+                withHostEnv
+                    None
+                    None
+                    (fun () ->
+                        try
+                            DotnetRuntime.ResolveFrameworksForDll root.AppDll
+                            |> Seq.map (fun f -> f.Name, f.Version, f.Directory)
+                            |> List.ofSeq
+                            |> Ok
+                        with e ->
+                            Error e
+                    )
+            finally
+                Environment.SetEnvironmentVariable (name, previous)
+
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
+
+    /// hostfxr truncates a numeric prerelease identifier to 32 bits before comparing, where FxVersion compares it at
+    /// full width. So a version with a wider identifier, installed or requested, is refused rather than ranked.
+    [<Test>]
+    let ``a prerelease identifier wider than 32 bits is refused`` () =
+        use root = new FakeRoot ()
+
+        let installed =
+            [ "1.0.0-2" ; "1.0.0-4294967297" ]
+            |> List.map (fun v ->
+                {
+                    Name = netCore
+                    Version = v
+                    Config = FrameworkConfig.Present (None, [])
+                }
+            )
+
+        let requesting (version : string) =
+            Text.Encoding.UTF8.GetBytes (
+                $"""{{"runtimeOptions": {{"tfm": "net8.0", "framework": {{"name": "Microsoft.NETCore.App", "version": "%s{version}"}}}}}}"""
+            )
+
+        // hostfxr reads 4294967297 as 1, ranks 1.0.0-4294967297 below 1.0.0-2, and takes it; full width takes 1.0.0-2.
+        root.PopulateRaw installed (requesting "1.0.0-0")
+
+        match runHost root.Muxer root.AppDll None None, resolveOurs root.Muxer root.AppDll None None with
+        | HostOutcome.Resolved (_ :: _), Error (:? NotSupportedException) -> ()
+        | host, ours -> failwith $"expected hostfxr to resolve and us to refuse, got %A{host} and %A{ours}"
+
+        root.PopulateRaw [ List.head installed ] (requesting "1.0.0-4294967297")
+
+        match resolveOurs root.Muxer root.AppDll None None with
+        | Error (:? NotSupportedException) -> ()
+        | other -> failwith $"expected NotSupportedException for a wide requested identifier, got %A{other}"
+
+    /// A link target ending in `/` names a directory. When it is a regular file, glibc's realpath fails (ENOTDIR),
+    /// while macOS's resolves it anyway: measured here, hostfxr on macOS runs the application. With no single answer,
+    /// such a path is refused.
+    [<Test>]
+    let ``a link target with a trailing slash naming a file is refused`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        let appDir = Path.GetDirectoryName root.AppDll
+        File.Move (root.AppDll, Path.Combine (appDir, "real.dll"))
+        File.Move (Path.Combine (appDir, "app.runtimeconfig.json"), Path.Combine (appDir, "real.runtimeconfig.json"))
+        let link = Path.Combine (appDir, "app.dll")
+        File.CreateSymbolicLink (link, "real.dll/") |> ignore<FileSystemInfo>
+
+        match resolveOurs root.Muxer link None None with
+        | Error (:? NotSupportedException) -> ()
+        | other -> failwith $"expected NotSupportedException, got %A{other}"
+
     [<Test>]
     let ``a missing DLL is reported`` () =
         use dir = new TempDir ()
