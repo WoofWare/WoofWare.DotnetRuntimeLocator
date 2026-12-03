@@ -12,6 +12,12 @@ namespace WoofWare.DotnetRuntimeLocator;
 public static partial class DotnetRuntime
 {
     /// <summary>
+    ///     The most symbolic links one path may run through before <see cref="RealPath" /> refuses it: the lower of
+    ///     the platforms' limits, MAXSYMLINKS in macOS's <c>sys/param.h</c> (32). Linux's realpath allows 40.
+    /// </summary>
+    private const int MaxSymlinksBeforeRefusal = 32;
+
+    /// <summary>
     ///     hostfxr's <c>Max_Framework_Resolve_Retries</c>: how many times it restarts the walk before giving up.
     /// </summary>
     private const int MaxFrameworkResolveRetries = 100;
@@ -59,8 +65,10 @@ public static partial class DotnetRuntime
     ///         DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX and DOTNET_DISABLE_RUNTIME_VERSIONS; a runtimeconfig.dev.json
     ///         which sets a roll-forward setting or names frameworks (or, on Windows, sets a tfm); multi-level lookup,
     ///         which hostfxr may do on Windows for an application targeting a .NET before 7; two installed versions of
-    ///         the chosen framework which differ only in build metadata; and a few malformed values on which hostfxr's
-    ///         behaviour is undefined, such as a framework name which is not a string.
+    ///         the chosen framework which differ only in build metadata; a path (to the DLL, the `dotnet` binary or a
+    ///         runtimeconfig) through more symbolic links than the lowest platform's realpath follows; and a few
+    ///         malformed values on which hostfxr's behaviour is undefined, such as a framework name which is not a
+    ///         string.
     ///     </para>
     ///     <para>
     ///         Framework names are compared ordinally, so on a case-insensitive filesystem a reference which spells
@@ -139,9 +147,20 @@ public static partial class DotnetRuntime
             throw new NotSupportedException(
                 $"The runtimeconfig at {configFilePath} targets '{appConfig.Tfm}', for which hostfxr on Windows may also search the global .NET installations (multi-level lookup), and this library does not model that. Setting DOTNET_MULTILEVEL_LOOKUP=0 turns it off.");
 
-        var env = dotnet == null
-            ? DotnetEnvironmentInfo.Get()
-            : DotnetEnvironmentInfo.GetSpecific(new FileInfo(dotnet));
+        DotnetEnvironmentInfo env;
+        if (dotnet == null)
+        {
+            env = DotnetEnvironmentInfo.Get();
+        }
+        else
+        {
+            // The muxer at this path finds its root from its own realpath, and .NET's FileInfo would collapse a `..`
+            // without regard to links, inventorying some other directory.
+            var muxer = OperatingSystem.IsWindows() ? dotnet : RealPath(dotnet);
+            if (muxer is null || !File.Exists(muxer))
+                throw new FileNotFoundException($"The dotnet executable does not exist: {dotnet}", dotnet);
+            env = DotnetEnvironmentInfo.GetSpecific(new FileInfo(muxer));
+        }
 
         return new FrameworkWalk(env, configFilePath).Resolve(appConfig.References);
     }
@@ -162,17 +181,21 @@ public static partial class DotnetRuntime
     ///     <c>..</c> steps up from wherever the components before it, links resolved, led. Null where realpath fails
     ///     because the path runs through something which is not a directory.
     /// </summary>
+    /// <exception cref="NotSupportedException">
+    ///     The path runs through more links than <see cref="MaxSymlinksBeforeRefusal" />. realpath fails there with
+    ///     ELOOP on some platforms and not others.
+    /// </exception>
     private static string? RealPath(string path)
     {
         var absolute = Path.IsPathRooted(path) ? path : Path.Combine(Environment.CurrentDirectory, path);
-        return Resolve("/", absolute.Split('/', StringSplitOptions.RemoveEmptyEntries), 0);
+
+        // realpath counts every link it follows in one resolution, not only nested ones.
+        var links = 0;
+        return Resolve("/", absolute.Split('/', StringSplitOptions.RemoveEmptyEntries));
 
         // `resolved` is a directory with no links in it; resolve `components` on top of it.
-        static string? Resolve(string resolved, IReadOnlyList<string> components, int depth)
+        string? Resolve(string resolved, IReadOnlyList<string> components)
         {
-            // realpath gives up on a link loop (ELOOP); so does this.
-            if (depth > 40) throw new IOException($"Too many levels of symbolic links resolving {string.Join('/', components)}");
-
             foreach (var component in components)
             {
                 // realpath fails on a path through something which is not a directory.
@@ -194,9 +217,14 @@ public static partial class DotnetRuntime
                     continue;
                 }
 
+                links++;
+                if (links > MaxSymlinksBeforeRefusal)
+                    throw new NotSupportedException(
+                        $"Resolving {path} follows more than {MaxSymlinksBeforeRefusal} symbolic links, past which realpath fails (ELOOP) on some platforms and not others.");
+
                 var followed = target.StartsWith('/')
-                    ? Resolve("/", target.Split('/', StringSplitOptions.RemoveEmptyEntries), depth + 1)
-                    : Resolve(resolved, target.Split('/', StringSplitOptions.RemoveEmptyEntries), depth + 1);
+                    ? Resolve("/", target.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                    : Resolve(resolved, target.Split('/', StringSplitOptions.RemoveEmptyEntries));
                 if (followed is null) return null;
                 resolved = followed;
             }
@@ -337,18 +365,12 @@ public static partial class DotnetRuntime
         document = null;
         failure = null;
 
-        // hostfxr asks realpath whether the file exists, and reads any failure (a link to nothing, a link loop) as the
-        // file not existing. realpath follows a link's `..` from the link's target; .NET's ResolveLinkTarget collapses
-        // it lexically, so the path is resolved here as realpath resolves it. Windows has no such links to follow.
-        string? real;
-        try
-        {
-            real = OperatingSystem.IsWindows() ? Path.GetFullPath(path) : RealPath(path);
-        }
-        catch (IOException)
-        {
-            real = null;
-        }
+        // hostfxr asks realpath whether the file exists, and reads a failure (a link to nothing, a component which is
+        // not a directory) as the file not existing. realpath follows a link's `..` from the link's target; .NET's
+        // ResolveLinkTarget collapses it lexically, so the path is resolved here as realpath resolves it. A path
+        // through too many links, where realpath's ELOOP differs by platform, is refused by RealPath. Windows has no
+        // such links to follow.
+        var real = OperatingSystem.IsWindows() ? Path.GetFullPath(path) : RealPath(path);
 
         if (real is null) return true;
 
@@ -396,6 +418,17 @@ public static partial class DotnetRuntime
 
         // Only the bytes the value took count: hostfxr ignores whatever follows it.
         var consumedEnd = start + (int)reader.BytesConsumed;
+
+        // rapidjson's input ends at a raw NUL. The value's closing brace is its last consumed byte, so a NUL among
+        // those bytes cuts the value short, wherever it is (System.Text.Json skips one in a comment), and hostfxr
+        // cannot parse the file.
+        if (Array.IndexOf(bytes, (byte)0, start, consumedEnd - start) >= 0)
+        {
+            parsed.Dispose();
+            failure = $"hostfxr cannot parse {path} as JSON: it holds a NUL byte, at which rapidjson's input ends.";
+            return false;
+        }
+
         var consumedDivergence = ReaderDivergence(bytes, start, consumedEnd, path);
         if (consumedDivergence is not null)
         {
