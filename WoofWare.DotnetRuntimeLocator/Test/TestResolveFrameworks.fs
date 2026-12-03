@@ -111,6 +111,10 @@ module TestResolveFrameworks =
                     "COREHOST_TRACE"
                     "COREHOST_TRACE_VERBOSITY"
                     "COREHOST_TRACEFILE"
+                    // From .NET 10 these take precedence over the COREHOST_ names.
+                    "DOTNET_HOST_TRACE"
+                    "DOTNET_HOST_TRACE_VERBOSITY"
+                    "DOTNET_HOST_TRACEFILE"
                 ] do
                 psi.Environment.Remove name |> ignore<bool>
 
