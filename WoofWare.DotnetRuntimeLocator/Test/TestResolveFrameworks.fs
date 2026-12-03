@@ -105,6 +105,7 @@ module TestResolveFrameworks =
                     "DOTNET_ROLL_FORWARD"
                     "DOTNET_ROLL_FORWARD_TO_PRERELEASE"
                     "DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX"
+                    "DOTNET_DISABLE_RUNTIME_VERSIONS"
                     "DOTNET_ROOT"
                     "DOTNET_MULTILEVEL_LOOKUP"
                     "COREHOST_TRACE"
@@ -177,18 +178,27 @@ module TestResolveFrameworks =
     /// Run `f` with `DOTNET_ROLL_FORWARD` and `DOTNET_ROLL_FORWARD_TO_PRERELEASE` set as given (unset for
     /// `None`), restoring both afterwards.
     let private withHostEnv (rollForward : string option) (toPrerelease : string option) (f : unit -> 'a) : 'a =
-        let previousRollForward = Environment.GetEnvironmentVariable "DOTNET_ROLL_FORWARD"
+        // The variables the host child runs without, too, so that both sides see the same environment.
+        let settings =
+            [
+                "DOTNET_ROLL_FORWARD", rollForward
+                "DOTNET_ROLL_FORWARD_TO_PRERELEASE", toPrerelease
+                "DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX", None
+                "DOTNET_DISABLE_RUNTIME_VERSIONS", None
+            ]
 
-        let previousPrerelease =
-            Environment.GetEnvironmentVariable "DOTNET_ROLL_FORWARD_TO_PRERELEASE"
+        let previous =
+            settings
+            |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
 
         try
-            Environment.SetEnvironmentVariable ("DOTNET_ROLL_FORWARD", Option.toObj rollForward)
-            Environment.SetEnvironmentVariable ("DOTNET_ROLL_FORWARD_TO_PRERELEASE", Option.toObj toPrerelease)
+            for name, value in settings do
+                Environment.SetEnvironmentVariable (name, Option.toObj value)
+
             f ()
         finally
-            Environment.SetEnvironmentVariable ("DOTNET_ROLL_FORWARD", previousRollForward)
-            Environment.SetEnvironmentVariable ("DOTNET_ROLL_FORWARD_TO_PRERELEASE", previousPrerelease)
+            for name, value in previous do
+                Environment.SetEnvironmentVariable (name, value)
 
     /// What `ResolveFrameworksForDll` answers for `appDll` against `muxer`'s installation.
     let private resolveOurs
@@ -1124,6 +1134,135 @@ module TestResolveFrameworks =
         DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer)
         |> Seq.length
         |> shouldBeGreaterThan 0
+
+    /// realpath steps up from wherever the components before a `..` led, links resolved; it does not collapse
+    /// `..` lexically.
+    [<Test>]
+    let ``a .. after a symbolic link steps up from the link's target`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        let appDir = Path.GetDirectoryName root.AppDll
+
+        Directory.CreateDirectory (Path.Combine (appDir, "sub"))
+        |> ignore<DirectoryInfo>
+
+        use elsewhere = new TempDir ()
+
+        Directory.CreateSymbolicLink (Path.Combine (elsewhere.Path, "sub"), Path.Combine (appDir, "sub"))
+        |> ignore<FileSystemInfo>
+        // Lexically this is elsewhere/app.dll, which does not exist; through the link it is the application.
+        let viaLink = elsewhere.Path + "/sub/../app.dll"
+
+        let host = runHost root.Muxer viaLink None None
+        let ours = resolveOurs root.Muxer viaLink None None
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
+
+    /// hostfxr names the runtimeconfig after the file a link leads to, less its last extension, whatever that is.
+    [<Test>]
+    let ``a link named .dll may lead to a file with another extension`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        let appDir = Path.GetDirectoryName root.AppDll
+        File.Move (root.AppDll, Path.Combine (appDir, "app.bin"))
+        use elsewhere = new TempDir ()
+        let link = Path.Combine (elsewhere.Path, "alias.dll")
+
+        File.CreateSymbolicLink (link, Path.Combine (appDir, "app.bin"))
+        |> ignore<FileSystemInfo>
+
+        let host = runHost root.Muxer link None None
+        let ours = resolveOurs root.Muxer link None None
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
+
+    /// rapidjson rejects a number too big for a double wherever it is, even in a property nobody reads.
+    [<Test>]
+    let ``a number too big for a double is invalid`` () =
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "unused": 1e400, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
+
+    /// rapidjson sets no depth limit, where System.Text.Json's default is 64.
+    [<Test>]
+    let ``deep nesting is not a parse failure`` () =
+        let deep = String.replicate 75 "[" + String.replicate 75 "]"
+
+        let config =
+            $"""{{"runtimeOptions": {{"tfm": "net8.0", "unused": %s{deep}, "framework": {{"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}}}}"""
+
+        agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 8.0.1" ])
+
+    /// hostfxr breaks a tie between versions differing only in build metadata by `readdir` order, which the
+    /// installation's listing does not preserve, so there is no answer to give.
+    [<Test>]
+    let ``a tie in build metadata is refused`` () =
+        use root = new FakeRoot ()
+
+        let installed =
+            [ "9.0.1+a" ; "9.0.1+b" ]
+            |> List.map (fun v ->
+                {
+                    Name = netCore
+                    Version = v
+                    Config = FrameworkConfig.Present (None, [])
+                }
+            )
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw installed (Text.Encoding.UTF8.GetBytes config)
+
+        match resolveOurs root.Muxer root.AppDll None None with
+        | Error (:? NotSupportedException) -> ()
+        | other -> failwith $"expected NotSupportedException, got %A{other}"
+
+    /// hostfxr reads strings up to a NUL, which this library does not model.
+    [<Test>]
+    let ``a NUL in a framework name is refused`` () =
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App\u0000suffix", "version": "8.0.0"}}}"""
+
+        match refusal config None with
+        | :? NotSupportedException -> ()
+        | e -> failwith $"expected NotSupportedException, got %O{e}"
+
+    /// Whether hostfxr honours DOTNET_DISABLE_RUNTIME_VERSIONS depends on its version, and the installation is listed
+    /// by this process's hostfxr, which need not be the one `dotnet` loads.
+    [<Test>]
+    let ``DOTNET_DISABLE_RUNTIME_VERSIONS is refused`` () =
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), netCoreReference)
+        let name = "DOTNET_DISABLE_RUNTIME_VERSIONS"
+        let previous = Environment.GetEnvironmentVariable name
+
+        try
+            Environment.SetEnvironmentVariable (name, "1.2.3")
+
+            Assert.Throws<NotSupportedException> (fun () ->
+                DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer) |> ignore
+            )
+            |> ignore
+        finally
+            Environment.SetEnvironmentVariable (name, previous)
 
     [<Test>]
     let ``a missing DLL is reported`` () =
