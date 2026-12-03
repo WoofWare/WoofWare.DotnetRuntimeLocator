@@ -373,31 +373,6 @@ public static partial class DotnetRuntime
         }
 
         var start = bytes is [0xEF, 0xBB, 0xBF, ..] ? 3 : 0;
-
-        // rapidjson on Unix does not check that the bytes are UTF-8, and on Windows converts them to UTF-16, where
-        // System.Text.Json refuses to decode a string which is not UTF-8. Neither behaviour is modelled, except where
-        // the very first token is not UTF-8, which both readers reject (a UTF-16 file, for instance).
-        var invalidUtf8 = FirstInvalidUtf8(bytes, start);
-        if (invalidUtf8 >= 0)
-        {
-            var firstToken = start;
-            while (firstToken < bytes.Length && bytes[firstToken] is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r')
-                firstToken++;
-
-            if (invalidUtf8 != firstToken)
-                throw new NotSupportedException(
-                    $"The file {path} is not UTF-8. hostfxr's handling of that depends on the platform, and this library does not model it.");
-
-            failure = $"hostfxr cannot parse {path} as JSON: it does not begin with a JSON value.";
-            return false;
-        }
-
-        // rapidjson ends a `//` comment only at a line feed, where System.Text.Json also ends it at a lone carriage
-        // return. A lone carriage return can only be whitespace or inside a comment, so refusing every one is safe.
-        for (var i = start; i < bytes.Length; i++)
-            if (bytes[i] == (byte)'\r' && (i + 1 == bytes.Length || bytes[i + 1] != (byte)'\n'))
-                throw new NotSupportedException(
-                    $"The file {path} holds a carriage return not followed by a line feed, which rapidjson and System.Text.Json read differently inside a comment.");
         var reader = new Utf8JsonReader(bytes.AsSpan(start),
             // rapidjson sets no depth limit.
             new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip, MaxDepth = int.MaxValue });
@@ -410,8 +385,22 @@ public static partial class DotnetRuntime
         }
         catch (JsonException e)
         {
+            // The reader stopped somewhere unknown, so look at the whole file for what the two readers treat
+            // differently; if it holds none of it, hostfxr fails too.
+            var divergence = ReaderDivergence(bytes, start, bytes.Length, path);
+            if (divergence is not null) throw new NotSupportedException(divergence);
+
             failure = $"hostfxr cannot parse {path} as JSON: {e.Message}";
             return false;
+        }
+
+        // Only the bytes the value took count: hostfxr ignores whatever follows it.
+        var consumedEnd = start + (int)reader.BytesConsumed;
+        var consumedDivergence = ReaderDivergence(bytes, start, consumedEnd, path);
+        if (consumedDivergence is not null)
+        {
+            parsed.Dispose();
+            throw new NotSupportedException(consumedDivergence);
         }
 
         if (parsed.RootElement.ValueKind != JsonValueKind.Object)
@@ -433,16 +422,58 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
-    ///     The index of the first byte of <paramref name="bytes" /> from <paramref name="start" /> which is not part of
-    ///     well-formed UTF-8, or -1.
+    ///     Why rapidjson and System.Text.Json may read <paramref name="bytes" /> between <paramref name="start" /> and
+    ///     <paramref name="end" /> differently, or null if they read it alike.
     /// </summary>
-    private static int FirstInvalidUtf8(byte[] bytes, int start)
+    /// <remarks>
+    ///     rapidjson on Unix does not check that the bytes are UTF-8, and on Windows converts them to UTF-16, where
+    ///     System.Text.Json refuses to decode a string which is not UTF-8. A first token which is not UTF-8 (a UTF-16
+    ///     file, say) both reject at once, so nothing after it is a divergence. rapidjson ends a <c>//</c> comment only at a line
+    ///     feed, where System.Text.Json also ends it at a lone carriage return, and fails on U+2028 and U+2029 in it. A
+    ///     lone carriage return can only be whitespace or in a comment, so every one counts; U+2028 and U+2029 count
+    ///     wherever they are, which is wider than needed.
+    /// </remarks>
+    private static string? ReaderDivergence(byte[] bytes, int start, int end, string path)
     {
-        var span = bytes.AsSpan(start);
+        var invalidUtf8 = FirstInvalidUtf8(bytes, start, end);
+        if (invalidUtf8 >= 0)
+        {
+            var firstToken = start;
+            while (firstToken < end && bytes[firstToken] is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r')
+                firstToken++;
+
+            // Both readers fail on the first token, so nothing after it matters.
+            if (invalidUtf8 == firstToken) return null;
+
+            return
+                $"The file {path} is not UTF-8. hostfxr's handling of that depends on the platform, and this library does not model it.";
+        }
+
+        for (var i = start; i < end; i++)
+        {
+            if (bytes[i] == (byte)'\r' && (i + 1 == end || bytes[i + 1] != (byte)'\n'))
+                return
+                    $"The file {path} holds a carriage return not followed by a line feed, which rapidjson and System.Text.Json read differently inside a comment.";
+
+            if (bytes[i] == 0xE2 && i + 2 < end && bytes[i + 1] == 0x80 && bytes[i + 2] is 0xA8 or 0xA9)
+                return
+                    $"The file {path} holds U+2028 or U+2029, which rapidjson and System.Text.Json read differently inside a comment.";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     The index of the first byte of <paramref name="bytes" /> from <paramref name="start" /> up to
+    ///     <paramref name="end" /> which is not part of well-formed UTF-8, or -1.
+    /// </summary>
+    private static int FirstInvalidUtf8(byte[] bytes, int start, int end)
+    {
+        var span = bytes.AsSpan(start, end - start);
         while (!span.IsEmpty)
         {
             var status = System.Text.Rune.DecodeFromUtf8(span, out _, out var consumed);
-            if (status != System.Buffers.OperationStatus.Done) return bytes.Length - span.Length;
+            if (status != System.Buffers.OperationStatus.Done) return end - span.Length;
             span = span.Slice(consumed);
         }
 
