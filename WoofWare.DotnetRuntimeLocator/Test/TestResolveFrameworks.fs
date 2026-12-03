@@ -1594,6 +1594,113 @@ module TestResolveFrameworks =
         |> outcomeOf
         |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 8.0.1" ])
 
+    /// realpath follows `..` in the muxer's path from a link's target, as for the DLL's, so the installation is the
+    /// one the muxer at that path actually is: here `current/../dotnet` with `current` leading into the root.
+    [<Test>]
+    let ``a .. after a link in the dotnet path finds the root it leads to`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        let rootDir = Path.GetDirectoryName root.Muxer
+
+        Directory.CreateDirectory (Path.Combine (rootDir, "sub"))
+        |> ignore<DirectoryInfo>
+
+        use elsewhere = new TempDir ()
+
+        Directory.CreateSymbolicLink (Path.Combine (elsewhere.Path, "current"), Path.Combine (rootDir, "sub"))
+        |> ignore<FileSystemInfo>
+
+        // Lexically this is elsewhere/dotnet, which does not exist; through the link it is the root's muxer.
+        let viaLink = elsewhere.Path + "/current/../dotnet"
+
+        let host = runHost root.Muxer root.AppDll None None
+        let ours = resolveOurs viaLink root.AppDll None None
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
+
+    /// rapidjson's input ends at a raw NUL. One inside the first value (here in a block comment, which
+    /// System.Text.Json skips) cuts that value short, so hostfxr finds the runtimeconfig invalid. The escape `\u0000`
+    /// in a string, and a NUL after the value, are no such thing.
+    [<Test>]
+    let ``a raw NUL inside the first value is invalid`` () =
+        let withNul (before : string) (after : string) =
+            Array.concat
+                [
+                    Text.Encoding.UTF8.GetBytes before
+                    [| 0uy |]
+                    Text.Encoding.UTF8.GetBytes after
+                ]
+
+        let inComment =
+            withNul
+                """{"runtimeOptions": {"tfm": "net8.0", /* a"""
+                """b */ "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        agreesForRawConfig twoMajors inComment None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
+
+        let afterValue =
+            withNul
+                """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+                ""
+
+        agreesForRawConfig twoMajors afterValue None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 8.0.1" ])
+
+        let escaped =
+            Text.Encoding.UTF8.GetBytes
+                """{"runtimeOptions": {"tfm": "net8.0", "unused": "a\u0000b", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        agreesForRawConfig twoMajors escaped None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 8.0.1" ])
+
+    /// realpath gives up (ELOOP) after a platform's limit of links in one resolution, counted across the whole path:
+    /// 32 on macOS (MAXSYMLINKS in sys/param.h), 40 on Linux. Past the lower limit this refuses; below it, it
+    /// resolves as hostfxr does.
+    [<Test>]
+    let ``too many links in one path are refused`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
+        let appDir = Path.GetDirectoryName root.AppDll
+
+        // Each link leads back to the application's directory, so `l1/l2/.../ln/app.dll` is the application, reached
+        // through n links.
+        for i in 1..45 do
+            Directory.CreateSymbolicLink (Path.Combine (appDir, $"l%d{i}"), ".")
+            |> ignore<FileSystemInfo>
+
+        let through (n : int) =
+            appDir
+            + "/"
+            + String.Join ("/", [ 1..n ] |> List.map (fun i -> $"l%d{i}"))
+            + "/app.dll"
+
+        let few = through 20
+        let host = runHost root.Muxer few None None
+        let ours = resolveOurs root.Muxer few None None
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
+
+        let many = through 45
+
+        match runHost root.Muxer many None None, resolveOurs root.Muxer many None None with
+        | HostOutcome.Failed _, Error (:? NotSupportedException) -> ()
+        | host, ours -> failwith $"expected hostfxr to find no application and us to refuse, got %A{host} and %A{ours}"
+
     [<Test>]
     let ``a missing DLL is reported`` () =
         use dir = new TempDir ()
