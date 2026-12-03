@@ -356,6 +356,15 @@ public static partial class DotnetRuntime
         var value = Environment.GetEnvironmentVariable("DOTNET_ROLL_FORWARD_TO_PRERELEASE");
         if (string.IsNullOrEmpty(value)) return false;
 
+        return AtoiIsOne(value);
+    }
+
+    /// <summary>
+    ///     Whether C's <c>atoi</c> reads <paramref name="value" /> as 1: it skips leading whitespace, takes an
+    ///     optional sign and the leading run of digits, and yields 0 when there are none.
+    /// </summary>
+    private static bool AtoiIsOne(string value)
+    {
         var i = 0;
         // The whitespace atoi skips is the C locale's isspace, not Unicode's.
         while (i < value.Length && value[i] is ' ' or '\t' or '\n' or '\v' or '\f' or '\r') i++;
