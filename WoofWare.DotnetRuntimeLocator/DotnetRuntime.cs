@@ -459,6 +459,14 @@ public static class DotnetRuntime
         )).Prepend(dllParentDir.FullName).ToList();
     }
 
+    /// <summary>
+    ///     Not yet implemented.
+    /// </summary>
+    public static IReadOnlyList<ResolvedFramework> ResolveFrameworksForDll(string dllPath, string? dotnet = null)
+    {
+        throw new NotImplementedException();
+    }
+
     private record RuntimeOnDisk(
         DotnetEnvironmentFrameworkInfo Installed,
         FxVersion InstalledVersion);
