@@ -82,13 +82,14 @@ module TestResolveFrameworks =
         )
 
     /// What the real hostfxr resolves for `appDll`, when `muxer` runs it with `DOTNET_ROLL_FORWARD` and
-    /// `DOTNET_ROLL_FORWARD_TO_PRERELEASE` set as given.
-    let private runHost
+    /// `DOTNET_ROLL_FORWARD_TO_PRERELEASE` set as given; and whether it restarted its walk on the way, which it does
+    /// when a reference to an already resolved framework asks for more than the reference which resolved it.
+    let private runHostTraced
         (muxer : string)
         (appDll : string)
         (rollForward : string option)
         (toPrerelease : string option)
-        : HostOutcome
+        : HostOutcome * bool
         =
         let traceFile =
             Path.Combine (Path.GetTempPath (), "locator-trace-" + Path.GetRandomFileName ())
@@ -135,27 +136,43 @@ module TestResolveFrameworks =
 
             let lines = File.ReadAllLines traceFile
 
-            match
+            let restarted =
                 lines
-                |> Array.tryFindIndex (fun l -> l.Contains "--- Summary of all frameworks:")
-            with
-            | Some index ->
-                lines
-                |> Seq.skip (index + 1)
-                |> Seq.map (fun l -> summaryLine.Match l)
-                |> Seq.takeWhile (fun m -> m.Success)
-                |> Seq.map (fun m -> m.Groups.["name"].Value, m.Groups.["found"].Value, m.Groups.["folder"].Value)
-                |> List.ofSeq
-                |> Resolved
-            | None ->
-                // A self-contained application resolves no frameworks, so hostfxr writes no summary.
-                if lines |> Array.exists (fun l -> l.Contains "Executing as a self-contained app") then
-                    Resolved []
-                else
-                    Failed proc.ExitCode
+                |> Array.exists (fun l -> l.Contains "--- Restarting all framework resolution")
+
+            let outcome =
+                match
+                    lines
+                    |> Array.tryFindIndex (fun l -> l.Contains "--- Summary of all frameworks:")
+                with
+                | Some index ->
+                    lines
+                    |> Seq.skip (index + 1)
+                    |> Seq.map (fun l -> summaryLine.Match l)
+                    |> Seq.takeWhile (fun m -> m.Success)
+                    |> Seq.map (fun m -> m.Groups.["name"].Value, m.Groups.["found"].Value, m.Groups.["folder"].Value)
+                    |> List.ofSeq
+                    |> Resolved
+                | None ->
+                    // A self-contained application resolves no frameworks, so hostfxr writes no summary.
+                    if lines |> Array.exists (fun l -> l.Contains "Executing as a self-contained app") then
+                        Resolved []
+                    else
+                        Failed proc.ExitCode
+
+            outcome, restarted
         finally
             if File.Exists traceFile then
                 File.Delete traceFile
+
+    let private runHost
+        (muxer : string)
+        (appDll : string)
+        (rollForward : string option)
+        (toPrerelease : string option)
+        : HostOutcome
+        =
+        runHostTraced muxer appDll rollForward toPrerelease |> fst
 
     /// Run `f` with `DOTNET_ROLL_FORWARD` and `DOTNET_ROLL_FORWARD_TO_PRERELEASE` set as given (unset for
     /// `None`), restoring both afterwards.
@@ -367,11 +384,11 @@ module TestResolveFrameworks =
         (app : App)
         (rollForward : string option)
         (toPrerelease : string option)
-        : HostOutcome * Result<Found list, exn>
+        : (HostOutcome * bool) * Result<Found list, exn>
         =
         root.Populate installed app
 
-        runHost root.Muxer root.AppDll rollForward toPrerelease,
+        runHostTraced root.Muxer root.AppDll rollForward toPrerelease,
         resolveOurs root.Muxer root.AppDll rollForward toPrerelease
 
     /// Microsoft.NETCore.App and Microsoft.AspNetCore.App at each version, each ASP.NET Core naming the
@@ -396,7 +413,7 @@ module TestResolveFrameworks =
     /// The answer for `app` over `installed`, after checking that it is hostfxr's.
     let private agreedAnswer (installed : Installed list) (app : App) : (string * string * string) list =
         use root = new FakeRoot ()
-        let host, ours = bothAnswers root installed app None None
+        let (host, _), ours = bothAnswers root installed app None None
         assertAgrees host ours
 
         match ours with
@@ -511,7 +528,7 @@ module TestResolveFrameworks =
                 Frameworks = AppFrameworks.Array [ netCore, "9.0.0" ; aspNetCore, "9.0.0" ]
             }
 
-        let host, ours = bothAnswers root (realisticPair [ "9.0.3" ]) app None None
+        let (host, _), ours = bothAnswers root (realisticPair [ "9.0.3" ]) app None None
         assertAgrees host ours
 
         match ours with
@@ -550,16 +567,48 @@ module TestResolveFrameworks =
 
     let private names = [ netCore ; aspNetCore ; "Contoso.App" ]
 
-    /// Distinct names from `names`, in a random order, each with a version.
-    let private genReferences (maxCount : int) : Gen<(string * string) list> =
+    /// The versions installed for each of `names`, distinct within each name.
+    let private genInstalledVersions : Gen<Map<string, string list>> =
+        names
+        |> List.map (fun name ->
+            Gen.choose (0, 4)
+            |> Gen.bind (fun n -> Gen.listOfLength n genVersion)
+            |> Gen.map (fun versions -> name, List.distinct versions)
+        )
+        |> Gen.sequenceToList
+        |> Gen.map Map.ofList
+
+    /// A version to request of `name`: usually one which is installed, so that a good share of cases resolve.
+    let private genRequest (installed : Map<string, string list>) (name : string) : Gen<string> =
+        match installed.[name] with
+        | [] -> genVersion
+        | versions -> Gen.frequency [ 3, Gen.elements versions ; 1, genVersion ]
+
+    /// Distinct names, in a random order, each with a version to request. The names are usually ones which are
+    /// installed, so that a good share of cases resolve.
+    let private genReferences
+        (installed : Map<string, string list>)
+        (minCount : int)
+        (maxCount : int)
+        : Gen<(string * string) list>
+        =
         gen {
-            let! count = Gen.choose (0, maxCount)
-            let! chosen = Gen.shuffle names
-            let! versions = Gen.listOfLength count genVersion
-            return List.zip (List.ofArray chosen |> List.take count) versions
+            let installedNames = names |> List.filter (fun name -> not installed.[name].IsEmpty)
+
+            let! pool =
+                if installedNames.IsEmpty then
+                    Gen.constant names
+                else
+                    Gen.frequency [ 6, Gen.constant installedNames ; 1, Gen.constant names ]
+
+            let! count = Gen.choose (min minCount pool.Length, min maxCount pool.Length)
+            let! chosen = Gen.shuffle pool
+            let chosen = List.ofArray chosen |> List.take count
+            let! versions = chosen |> List.map (genRequest installed) |> Gen.sequenceToList
+            return List.zip chosen versions
         }
 
-    let private genFrameworkConfig : Gen<FrameworkConfig> =
+    let private genFrameworkConfig (installed : Map<string, string list>) : Gen<FrameworkConfig> =
         Gen.frequency
             [
                 2, Gen.constant FrameworkConfig.Absent
@@ -567,53 +616,37 @@ module TestResolveFrameworks =
                 12,
                 gen {
                     let! rollForward = genOptionalPolicy
-                    let! refs = genReferences 2
+                    let! refs = genReferences installed 0 2
                     return FrameworkConfig.Present (rollForward, refs)
                 }
             ]
 
-    let private genInstalled : Gen<Installed list> =
-        gen {
-            let! perName =
-                names
-                |> List.map (fun name ->
-                    gen {
-                        let! versions = Gen.choose (0, 4) |> Gen.bind (fun n -> Gen.listOfLength n genVersion)
+    let private genInstalled (installed : Map<string, string list>) : Gen<Installed list> =
+        [
+            for KeyValue (name, versions) in installed do
+                for version in versions do
+                    genFrameworkConfig installed
+                    |> Gen.map (fun config ->
+                        {
+                            Name = name
+                            Version = version
+                            Config = config
+                        }
+                    )
+        ]
+        |> Gen.sequenceToList
 
-                        let! configs = Gen.listOfLength (List.length (List.distinct versions)) genFrameworkConfig
-
-                        return
-                            List.zip (List.distinct versions) configs
-                            |> List.map (fun (version, config) ->
-                                {
-                                    Name = name
-                                    Version = version
-                                    Config = config
-                                }
-                            )
-                    }
-                )
-                |> Gen.sequenceToList
-
-            return List.concat perName
-        }
-
-    let private genApp : Gen<App> =
+    let private genApp (installed : Map<string, string list>) : Gen<App> =
         gen {
             let! rollForward = genOptionalPolicy
 
             let! frameworks =
                 Gen.frequency
                     [
-                        4,
-                        genReferences 1
-                        |> Gen.map (
-                            List.tryHead
-                            >> Option.map AppFrameworks.Single
-                            >> Option.defaultValue AppFrameworks.NoFrameworks
-                        )
-                        8, genReferences 3 |> Gen.map AppFrameworks.Array
-                        1, genReferences 2 |> Gen.map AppFrameworks.Included
+                        4, genReferences installed 1 1 |> Gen.map (List.exactlyOne >> AppFrameworks.Single)
+                        12, genReferences installed 1 3 |> Gen.map AppFrameworks.Array
+                        1, Gen.constant (AppFrameworks.Array [])
+                        1, genReferences installed 0 2 |> Gen.map AppFrameworks.Included
                         1, Gen.constant AppFrameworks.NoFrameworks
                     ]
 
@@ -632,17 +665,21 @@ module TestResolveFrameworks =
     let ``every resolution agrees with hostfxr's`` () =
         use root = new FakeRoot ()
         let mutable resolved = 0
-        let mutable failed = 0
+        let mutable restarted = 0
 
         let property
             (installed : Installed list, app : App, rollForward : string option, toPrerelease : string option)
             =
-            let host, ours = bothAnswers root installed app rollForward toPrerelease
+            let (host, hostRestarted), ours =
+                bothAnswers root installed app rollForward toPrerelease
 
             match host with
             | HostOutcome.Resolved (_ :: _) -> resolved <- resolved + 1
-            | HostOutcome.Resolved [] -> ()
-            | HostOutcome.Failed _ -> failed <- failed + 1
+            | HostOutcome.Resolved []
+            | HostOutcome.Failed _ -> ()
+
+            if hostRestarted then
+                restarted <- restarted + 1
 
             try
                 assertAgrees host ours
@@ -652,18 +689,21 @@ module TestResolveFrameworks =
 
         let gen =
             gen {
-                let! installed = genInstalled
-                let! app = genApp
+                let! versions = genInstalledVersions
+                let! installed = genInstalled versions
+                let! app = genApp versions
                 let! rollForward = Gen.frequency [ 5, Gen.constant None ; 2, Gen.map Some genPolicy ]
                 let! toPrerelease = Gen.frequency [ 4, Gen.constant None ; 1, Gen.constant (Some "1") ]
                 return installed, app, rollForward, toPrerelease
             }
 
-        Check.One (Config.QuickThrowOnFailure.WithMaxTest 400, Prop.forAll (Arb.fromGen gen) property)
+        Check.One (Config.QuickThrowOnFailure.WithMaxTest 500, Prop.forAll (Arb.fromGen gen) property)
 
-        // A generator which made hostfxr fail every time would check nothing about the walk.
-        TestContext.Out.WriteLine $"non-empty resolutions: %d{resolved}; failures: %d{failed}"
-        resolved |> shouldBeGreaterThan 100
+        // A generator which made hostfxr fail every time would check nothing about the walk, and one which never
+        // made it restart would check nothing about reconciliation.
+        TestContext.Out.WriteLine $"non-empty resolutions: %d{resolved}; restarts: %d{restarted}"
+        resolved |> shouldBeGreaterThan 150
+        restarted |> shouldBeGreaterThan 25
 
     /// A real application in the real installation: this test assembly, which names Microsoft.NETCore.App.
     [<Test>]
