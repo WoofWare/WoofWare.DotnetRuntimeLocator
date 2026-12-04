@@ -217,12 +217,12 @@ public record DotnetEnvironmentInfo(
         }
     }
 
-    private static FileInfo? FindDotnetAbove(DirectoryInfo path)
+    private static string? FindDotnetAbove(DirectoryInfo path)
     {
         while (true)
         {
             var candidate = Path.Combine(path.FullName, "dotnet");
-            if (File.Exists(candidate)) return new FileInfo(candidate);
+            if (File.Exists(candidate)) return candidate;
 
             if (ReferenceEquals(path.Parent, null)) return null;
 
@@ -230,7 +230,7 @@ public record DotnetEnvironmentInfo(
         }
     }
 
-    private static FileInfo? LocateDotnetExe()
+    private static string? LocateDotnetExe()
     {
         var path = Environment.GetEnvironmentVariable("PATH");
         if (path != null)
@@ -238,7 +238,7 @@ public record DotnetEnvironmentInfo(
             foreach (var component in path.Split(':'))
             {
                 var dotnet = Path.Combine(component, "dotnet");
-                if (File.Exists(dotnet)) return new FileInfo(dotnet);
+                if (File.Exists(dotnet)) return dotnet;
             }
         }
 
@@ -253,14 +253,19 @@ public record DotnetEnvironmentInfo(
     /// <exception cref="Exception">Throws on any failure; handles nothing gracefully.</exception>
     public static DotnetEnvironmentInfo Get()
     {
-        var dotnetExe = Environment.GetEnvironmentVariable("WOOFWARE_DOTNET_LOCATOR_DOTNET_EXE") switch
-        {
-            null => LocateDotnetExe(),
-            var s => new FileInfo(s)
-        };
+        var dotnetExe = DefaultDotnetExePath();
 
         // `null` can happen! Maybe we're self-contained.
-        return GetSpecific(dotnetExe);
+        return GetSpecific(dotnetExe is null ? null : new FileInfo(dotnetExe));
+    }
+
+    /// <summary>
+    ///     The path of the `dotnet` executable <see cref="Get" /> uses, spelled as found (FileInfo would collapse a
+    ///     <c>..</c> in it without regard to links), or null if none was found.
+    /// </summary>
+    internal static string? DefaultDotnetExePath()
+    {
+        return Environment.GetEnvironmentVariable("WOOFWARE_DOTNET_LOCATOR_DOTNET_EXE") ?? LocateDotnetExe();
     }
 }
 

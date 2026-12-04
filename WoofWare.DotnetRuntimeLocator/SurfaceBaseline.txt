@@ -50,8 +50,24 @@ WoofWare.DotnetRuntimeLocator.DotnetEnvironmentSdkInfo.set_Version [method]: str
 WoofWare.DotnetRuntimeLocator.DotnetEnvironmentSdkInfo.Version [property]: string
 WoofWare.DotnetRuntimeLocator.DotnetRuntime inherit obj
 WoofWare.DotnetRuntimeLocator.DotnetRuntime.DeserializeRuntimeConfig [static method]: string -> WoofWare.DotnetRuntimeLocator.RuntimeConfig
+WoofWare.DotnetRuntimeLocator.DotnetRuntime.ResolveFrameworksForDll [static method]: (string, string) -> WoofWare.DotnetRuntimeLocator.ResolvedFramework System.Collections.Generic.IReadOnlyList
 WoofWare.DotnetRuntimeLocator.DotnetRuntime.RuntimeConfigPathForDll [static method]: string -> string
 WoofWare.DotnetRuntimeLocator.DotnetRuntime.SelectForDll [static method]: (string, string) -> string System.Collections.Generic.IReadOnlyList
+WoofWare.DotnetRuntimeLocator.ResolvedFramework inherit obj, implements WoofWare.DotnetRuntimeLocator.ResolvedFramework System.IEquatable
+WoofWare.DotnetRuntimeLocator.ResolvedFramework..ctor [constructor]: (string, string, string)
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.<Clone>$ [method]: unit -> WoofWare.DotnetRuntimeLocator.ResolvedFramework
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.Deconstruct [method]: (System.String&, System.String&, System.String&) -> unit
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.Directory [property]: string
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.get_Directory [method]: unit -> string
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.get_Name [method]: unit -> string
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.get_Version [method]: unit -> string
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.Name [property]: string
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.op_Equality [static method]: (WoofWare.DotnetRuntimeLocator.ResolvedFramework, WoofWare.DotnetRuntimeLocator.ResolvedFramework) -> bool
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.op_Inequality [static method]: (WoofWare.DotnetRuntimeLocator.ResolvedFramework, WoofWare.DotnetRuntimeLocator.ResolvedFramework) -> bool
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.set_Directory [method]: string -> unit
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.set_Name [method]: string -> unit
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.set_Version [method]: string -> unit
+WoofWare.DotnetRuntimeLocator.ResolvedFramework.Version [property]: string
 WoofWare.DotnetRuntimeLocator.RollForward inherit System.Enum
 WoofWare.DotnetRuntimeLocator.RollForward.Disable [static field]: WoofWare.DotnetRuntimeLocator.RollForward = Disable
 WoofWare.DotnetRuntimeLocator.RollForward.LatestMajor [static field]: WoofWare.DotnetRuntimeLocator.RollForward = LatestMajor

@@ -22,6 +22,10 @@ let info = DotnetEnvironmentInfo.GetSpecific "/path/to/dotnet"
 let dirsToSearch : string seq = DotnetRuntime.SelectForDll "/path/to/dll.dll"
 // or, if you would be running with a specific `/path/to/dotnet exec /path/to/dll.dll`:
 let dirsToSearch : string seq = DotnetRuntime.SelectForDll ("/path/to/dll.dll", "/path/to/dotnet")
+
+// identify the frameworks hostfxr resolves for a DLL, in hostfxr's order (highest level first, so
+// Microsoft.AspNetCore.App comes before Microsoft.NETCore.App), each with its name, version and directory
+let frameworks : ResolvedFramework seq = DotnetRuntime.ResolveFrameworksForDll "/path/to/dll.dll"
 ```
 
 ## Troubleshooting
