@@ -65,7 +65,9 @@ public static partial class DotnetRuntime
     ///         DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX and DOTNET_DISABLE_RUNTIME_VERSIONS; a runtimeconfig.dev.json
     ///         which sets a roll-forward setting or names frameworks (or, on Windows, sets a tfm); multi-level lookup,
     ///         which hostfxr may do on Windows for an application targeting a .NET before 7; two installed versions of
-    ///         the chosen framework which differ only in build metadata; a path (to the DLL, the `dotnet` binary or a
+    ///         the chosen framework which differ only in build metadata; a version (requested, or installed for a
+    ///         framework whose versions hostfxr ranks) with a numeric prerelease identifier wider than 32 bits; a link
+    ///         whose target ends in `/` but is not a directory; a path (to the DLL, the `dotnet` binary or a
     ///         runtimeconfig) through more symbolic links than the lowest platform's realpath follows; and a few
     ///         malformed values on which hostfxr's behaviour is undefined, such as a framework name which is not a
     ///         string.
@@ -147,18 +149,20 @@ public static partial class DotnetRuntime
             throw new NotSupportedException(
                 $"The runtimeconfig at {configFilePath} targets '{appConfig.Tfm}', for which hostfxr on Windows may also search the global .NET installations (multi-level lookup), and this library does not model that. Setting DOTNET_MULTILEVEL_LOOKUP=0 turns it off.");
 
+        // The muxer at this path finds its root from its own realpath, and .NET's FileInfo would collapse a `..`
+        // without regard to links, inventorying some other directory. A path found rather than given is no different.
+        var dotnetPath = dotnet ?? DotnetEnvironmentInfo.DefaultDotnetExePath();
         DotnetEnvironmentInfo env;
-        if (dotnet == null)
+        if (dotnetPath == null)
         {
-            env = DotnetEnvironmentInfo.Get();
+            // No `dotnet` found: as DotnetEnvironmentInfo.Get does, let hostfxr decide.
+            env = DotnetEnvironmentInfo.GetSpecific(null);
         }
         else
         {
-            // The muxer at this path finds its root from its own realpath, and .NET's FileInfo would collapse a `..`
-            // without regard to links, inventorying some other directory.
-            var muxer = OperatingSystem.IsWindows() ? dotnet : RealPath(dotnet);
+            var muxer = OperatingSystem.IsWindows() ? dotnetPath : RealPath(dotnetPath);
             if (muxer is null || !File.Exists(muxer))
-                throw new FileNotFoundException($"The dotnet executable does not exist: {dotnet}", dotnet);
+                throw new FileNotFoundException($"The dotnet executable does not exist: {dotnetPath}", dotnetPath);
             env = DotnetEnvironmentInfo.GetSpecific(new FileInfo(muxer));
         }
 
@@ -226,6 +230,13 @@ public static partial class DotnetRuntime
                     ? Resolve("/", target.Split('/', StringSplitOptions.RemoveEmptyEntries))
                     : Resolve(resolved, target.Split('/', StringSplitOptions.RemoveEmptyEntries));
                 if (followed is null) return null;
+
+                // A target ending in `/` names a directory. glibc's realpath fails (ENOTDIR) when it is not one, and
+                // macOS's resolves it anyway, so there is no one answer to give.
+                if (target.EndsWith('/') && !Directory.Exists(followed))
+                    throw new NotSupportedException(
+                        $"Resolving {path} follows the link {next} to '{target}', whose trailing `/` names a directory, but it is not one. realpath fails there on Linux and not on macOS.");
+
                 resolved = followed;
             }
 
@@ -254,6 +265,29 @@ public static partial class DotnetRuntime
         // A longer run would overflow hostfxr's std::stoul and end the process; it is not a version below 7.
         if (end - start > 9) return false;
         return int.Parse(tfm.AsSpan(start, end - start)) < 7;
+    }
+
+    /// <summary>
+    ///     Whether <paramref name="version" /> has a numeric prerelease identifier too wide for 32 bits. hostfxr
+    ///     truncates such an identifier to 32 bits before comparing, where <see cref="FxVersion" /> compares it at full
+    ///     width, so the two can rank versions differently.
+    /// </summary>
+    private static bool HasWidePrereleaseIdentifier(FxVersion version)
+    {
+        if (!version.IsPrerelease) return false;
+
+        foreach (var identifier in version.Pre.Substring(1).Split('.'))
+            if (identifier.Length > 0 && identifier.All(c => c is >= '0' and <= '9')
+                && (identifier.Length > 10 || ulong.Parse(identifier) > uint.MaxValue))
+                return true;
+
+        return false;
+    }
+
+    private static string WidePrereleaseRefusal(string what)
+    {
+        return
+            $"The version {what} has a numeric prerelease identifier wider than 32 bits. hostfxr truncates it to 32 bits before comparing versions, and this library does not model that.";
     }
 
     /// <summary>
@@ -289,6 +323,16 @@ public static partial class DotnetRuntime
         FrameworkReference reference, DotnetEnvironmentInfo env)
     {
         var policy = reference.Policy;
+
+        // Every parsed version of the framework is a candidate hostfxr ranks, except on the exact path, which compares
+        // spellings only.
+        if (policy != RollForward.Disable)
+            foreach (var candidate in env.Frameworks)
+                if (string.Equals(candidate.Name, reference.Name, StringComparison.Ordinal)
+                    && FxVersion.ParseOrNull(candidate.Version) is { } parsed
+                    && HasWidePrereleaseIdentifier(parsed))
+                    throw new NotSupportedException(WidePrereleaseRefusal($"{candidate.Name} {candidate.Version}"));
+
         var installed = ResolveAgainstInstalled(reference.Name, reference.Requested, policy, reference.PreferRelease,
             env);
         if (installed is null) return null;
@@ -796,6 +840,9 @@ public static partial class DotnetRuntime
         var parsedVersion = FxVersion.ParseOrNull(version);
         if (parsedVersion is null)
             return (null, undefined($"the framework version '{version}', which does not parse"));
+
+        if (HasWidePrereleaseIdentifier(parsedVersion))
+            return (null, new ConfigForResolution.Unsupported(WidePrereleaseRefusal(version)));
 
         foreach (var unmodelled in new[] { "rollForward", "applyPatches", "rollForwardOnNoCandidateFx" })
             if (FirstMember(element, unmodelled) is not null)
