@@ -23,7 +23,7 @@ jobs:
         fetch-depth: 0 # so that NerdBank.GitVersioning has access to history
     - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
       with:
-        dotnet-version: '8.0.x'
+        dotnet-version: '11.0.x'
     - name: Restore dependencies
       run: dotnet restore
     - name: Test
@@ -31,7 +31,7 @@ jobs:
     - name: Publish
       run: dotnet publish Example
     - name: Run example
-      run: ".\\Example\\bin\\Release\\net8.0\\Example.exe"
+      run: ".\\Example\\bin\\Release\\net11.0\\Example.exe"
 
   build:
     strategy:
@@ -64,7 +64,8 @@ jobs:
     - name: Publish example non-self-contained
       run: nix develop --command dotnet publish --verbosity normal --configuration ${{matrix.config}} Example
     - name: Run example non-self-contained
-      run: "./Example/bin/${{matrix.config}}/net*/Example"
+      # The Nix apphost needs the matching Nix runtime, including its native dependencies.
+      run: nix develop --command ./Example/bin/${{matrix.config}}/net*/Example
 
   build-nix:
     runs-on: ubuntu-latest
@@ -76,6 +77,11 @@ jobs:
         with:
           extra_nix_config: |
             access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+      - name: Read from Cachix
+        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: smaug123
+          skipPush: true
       - name: Build
         run: nix build
       - name: Reproducibility check

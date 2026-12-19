@@ -14,8 +14,8 @@
     flake-utils.lib.eachDefaultSystem (system: let
       pkgs = nixpkgs.legacyPackages.${system};
       pname = "WoofWare.DotnetRuntimeLocator";
-      dotnet-sdk = pkgs.dotnet-sdk_9;
-      dotnet-runtime = pkgs.dotnetCorePackages.runtime_9_0;
+      dotnet-sdk = pkgs.dotnetCorePackages.sdk_11_0;
+      dotnet-runtime = pkgs.dotnetCorePackages.runtime_11_0;
       version = "0.1";
       dotnetTool = dllOverride: toolName: toolVersion: hash:
         pkgs.stdenvNoCC.mkDerivation rec {
@@ -59,6 +59,7 @@
       };
       devShell = pkgs.mkShell {
         buildInputs = [dotnet-sdk];
+        DOTNET_ROOT = "${dotnet-sdk}/share/dotnet";
         packages = [
           pkgs.alejandra
           pkgs.lychee
