@@ -32,10 +32,10 @@ module TestRuntimeConfigParse =
 
         let actual = JsonSerializer.Deserialize<RuntimeConfig> runtimeConfig
 
-        actual.RuntimeOptions.Tfm |> shouldEqual "net9.0"
+        actual.RuntimeOptions.Tfm |> shouldEqual "net11.0"
 
         actual.RuntimeOptions.Framework
-        |> shouldEqual (RuntimeConfigFramework (Name = "Microsoft.NETCore.App", Version = "9.0.0"))
+        |> shouldEqual (RuntimeConfigFramework (Name = "Microsoft.NETCore.App", Version = "11.0.0"))
 
         actual.RuntimeOptions.Frameworks |> shouldEqual null
         actual.RuntimeOptions.IncludedFrameworks |> shouldEqual null
