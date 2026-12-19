@@ -59,6 +59,7 @@
       };
       devShell = pkgs.mkShell {
         buildInputs = [dotnet-sdk];
+        DOTNET_ROOT = "${dotnet-sdk}/share/dotnet";
         packages = [
           pkgs.alejandra
           pkgs.lychee
