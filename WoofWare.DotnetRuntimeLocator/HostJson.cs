@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Buffers.Binary;
 using System.IO;
 using System.Text;
@@ -340,42 +341,57 @@ internal static class HostJson
     /// </param>
     public static HostJsonParse Parse(byte[] file, HostPlatform platform, int pageSize)
     {
-        // Each generation's answer is kept only as a description, and a parsed document as its canonical encoding,
-        // so that only one generation's tree is alive at a time.
-        var verdicts = new List<(HostJsonReader Reader, byte[]? Canonical, string? Rejection)>();
-        HostJsonParse? newest = null;
+        // The generations read identically until the parse reaches a point where they differ, so one pass which
+        // reaches none of those points is every generation's answer.
+        var (newest, divergent) = ParseTracked(file, platform, HostJsonReader.Net11, pageSize);
+        if (!divergent) return newest;
+
+        // Otherwise read the file with each generation in turn, keeping only the first parsed document's canonical
+        // encoding to compare the others with, so that at most one tree is alive at a time.
+        byte[]? reference = null;
+        var allRejected = true;
+        var allParsedAlike = true;
+        var verdicts = new List<(HostJsonReader Reader, string Verdict)>();
 
         foreach (var reader in Readers)
         {
-            newest = ParseAs(file, platform, reader, pageSize);
-            switch (newest)
+            var outcome = reader == HostJsonReader.Net11 ? newest : ParseAs(file, platform, reader, pageSize);
+            switch (outcome)
             {
                 case HostJsonParse.Unknowable:
-                    return newest;
+                    return outcome;
                 case HostJsonParse.Parsed parsed:
-                    verdicts.Add((reader, Canonical(parsed.Root), null));
+                    allRejected = false;
+                    var canonical = Canonical(parsed.Root);
+                    if (reference is null)
+                    {
+                        reference = canonical;
+                        verdicts.Add((reader, "parse it"));
+                    }
+                    else if (canonical.AsSpan().SequenceEqual(reference))
+                    {
+                        verdicts.Add((reader, "parse it"));
+                    }
+                    else
+                    {
+                        allParsedAlike = false;
+                        verdicts.Add((reader, "parse it to a different value"));
+                    }
+
                     break;
                 case HostJsonParse.Rejected rejected:
-                    verdicts.Add((reader, null, rejected.Reason));
+                    allParsedAlike = false;
+                    verdicts.Add((reader, $"reject it ({rejected.Reason})"));
                     break;
                 default:
-                    throw new InvalidOperationException($"unrecognised parse outcome {newest}");
+                    throw new InvalidOperationException($"unrecognised parse outcome {outcome}");
             }
         }
 
-        var first = verdicts[0].Canonical;
-        var agree = first is null
-            ? verdicts.All(v => v.Canonical is null)
-            : verdicts.All(v => v.Canonical is not null && v.Canonical.AsSpan().SequenceEqual(first));
-        if (agree) return newest!;
+        if (allRejected || allParsedAlike) return newest;
 
         var described = verdicts
-            .GroupBy(v => v.Canonical switch
-            {
-                null => $"reject it ({v.Rejection})",
-                var c when first is not null && c.AsSpan().SequenceEqual(first) => "parse it",
-                _ => first is null ? "parse it" : "parse it to a different value"
-            })
+            .GroupBy(v => v.Verdict)
             .Select(g => $"{Describe(g.Select(v => v.Reader).ToList())} {g.Key}");
 
         return new HostJsonParse.Unknowable(
@@ -493,19 +509,45 @@ internal static class HostJson
     /// <param name="pageSize">The size of a page of memory where the host runs.</param>
     public static HostJsonParse ParseAs(byte[] file, HostPlatform platform, HostJsonReader reader, int pageSize)
     {
+        return ParseTracked(file, platform, reader, pageSize).Outcome;
+    }
+
+    /// <summary>
+    ///     As <see cref="ParseAs" />, and also whether the parse reached any point where the generations of the
+    ///     host's reader differ. Where it reached none, every generation reads the file as this one does.
+    /// </summary>
+    private static (HostJsonParse Outcome, bool Divergent) ParseTracked(
+        byte[] file,
+        HostPlatform platform,
+        HostJsonReader reader,
+        int pageSize)
+    {
         Debug.Assert(pageSize > 0 && (pageSize & (pageSize - 1)) == 0, "a page size is a power of two");
 
         // hostfxr 10 and 11 map the file into memory, and mapping zero bytes fails; hostfxr 7 to 9 read nothing, and
         // rapidjson finds the document empty.
         if (file.Length == 0)
-            return new HostJsonParse.Rejected("The file is empty.");
+            return (new HostJsonParse.Rejected("The file is empty."), false);
 
         // rapidjson counts string lengths and exponents in 32-bit integers, which a file this large could overflow.
         if (file.Length > MaxFileLength)
-            return new HostJsonParse.Unknowable(
-                $"The file is {file.Length} bytes long. Past {MaxFileLength} bytes, rapidjson's 32-bit counts may overflow, and this library does not model that.");
+            return (
+                new HostJsonParse.Unknowable(
+                    $"The file is {file.Length} bytes long. Past {MaxFileLength} bytes, rapidjson's 32-bit counts may overflow, and this library does not model that."),
+                false);
 
-        return new Reader(file, platform, reader, pageSize).ParseDocument();
+        // hostfxr 7 to 9 look for a byte-order mark by reading three bytes from their std::ifstream whenever the file
+        // starts with EF. In a shorter file that read fails, which leaves the stream failed, so that it cannot then
+        // tell them the file's size.
+        if (reader is HostJsonReader.Net7To8 or HostJsonReader.Net9 && file is [0xEF] or [0xEF, _])
+            return (
+                new HostJsonParse.Rejected(
+                    $"{Describe([reader])} could not get the size of the file: it starts with EF, as a byte-order mark does, but is too short to hold one, and reading one leaves the host's file stream failed."),
+                true);
+
+        var parse = new Reader(file, platform, reader, pageSize);
+        var outcome = parse.ParseDocument();
+        return (outcome, parse.Divergent);
     }
 
     /// <summary>
@@ -527,14 +569,27 @@ internal static class HostJson
 
         private int _pos;
 
+        /// <summary>Whether the parse decoded the escape of a lone low surrogate.</summary>
+        private bool _divergentSurrogate;
+
         /// <summary>Why parsing stopped with no answer at all, if it did.</summary>
         private string? _stoppedUnknowable;
 
         private bool Failed => _error is not null || _stoppedUnknowable is not null;
 
+        /// <summary>
+        ///     Whether this parse reached a point where the generations of the host's reader differ, so that another
+        ///     generation might have read the file differently. Set by <see cref="ParseDocument" />.
+        /// </summary>
+        public bool Divergent { get; private set; }
+
         public HostJsonParse ParseDocument()
         {
             _pos = _start;
+
+            // A piece of a byte-order mark where the document starts: hostfxr 11 skips it, and the others take it as
+            // the start of the document (or, in a file too short to hold a whole mark, cannot read the file at all).
+            if (Peek() is 0xEF or 0xBB or 0xBF) Divergent = true;
 
             // hostfxr 11's rapidjson reads through an EncodedInputStream<UTF8>, whose constructor skips each of the
             // bytes EF, BB and BF in turn if it comes next.
@@ -544,6 +599,18 @@ internal static class HostJson
                         Take();
 
             var root = ParseRoot();
+
+            // At the end of the file, the generations differ in what they read next: hostfxr 10 may read past its
+            // mapping, and hostfxr 11 stays at the end where the others read on past their NUL.
+            if (_furthestRead >= file.Length) Divergent = true;
+            if (_divergentSurrogate) Divergent = true;
+
+            // On Windows, hostfxr 7 to 9 may end the file at a Ctrl-Z.
+            if (platform == HostPlatform.Windows)
+            {
+                var ctrlZ = System.Array.IndexOf(file, (byte)0x1A, _start);
+                if (ctrlZ >= 0 && _furthestRead >= ctrlZ) Divergent = true;
+            }
 
             // hostfxr 10 parses the mapped file as a C string, and the file has no NUL after it. Past its end, the
             // rest of its last page reads as zero; reading past that page is a crash on some hosts, and the parse
@@ -706,11 +773,22 @@ internal static class HostJson
 
         private bool EnterContainer(int depth)
         {
-            if (depth <= MaxDepth) return true;
+            if (depth > MaxDepth)
+            {
+                _stoppedUnknowable =
+                    $"The document nests more than {MaxDepth} deep. The host parses by recursion with no limit of its own, so whether it reads this or runs out of stack depends on the host; this library refuses to guess.";
+                return false;
+            }
 
-            _stoppedUnknowable =
-                $"The document nests more than {MaxDepth} deep. The host parses by recursion with no limit of its own, so whether it reads this or runs out of stack depends on the host; this library refuses to guess.";
-            return false;
+            // This reader recurses as the host's does, so it must not run its own caller out of stack.
+            if (!RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            {
+                _stoppedUnknowable =
+                    $"The document nests {depth} deep, and this thread ran short of stack reading it, so this library gives no answer for it.";
+                return false;
+            }
+
+            return true;
         }
 
         private HostJsonValue? ParseObject(int depth)
@@ -859,6 +937,8 @@ internal static class HostJson
                         Take();
                         var codepoint = ParseHex4(escapeOffset);
                         if (Failed) return null;
+                        // A lone low surrogate, which hostfxr 7 and 8 accept and the others refuse.
+                        if (codepoint is >= 0xDC00 and <= 0xDFFF) _divergentSurrogate = true;
                         // hostfxr 7 and 8's rapidjson checks only a high surrogate, and takes a low one as it is.
                         var surrogateChecked = reader == HostJsonReader.Net7To8
                             ? codepoint is >= 0xD800 and <= 0xDBFF

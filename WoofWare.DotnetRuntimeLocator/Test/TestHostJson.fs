@@ -55,6 +55,8 @@ module TestHostJson =
         /// rapidjson's error message, and the offset it reported.
         | ParseError of message : string * offset : int
         | NotAnObject
+        /// The host failed before parsing: hostfxr 7 to 9 cannot get the size of some files.
+        | CouldNotRead
         | Unknowable
 
     /// A page size, for examples which do not depend on it.
@@ -71,6 +73,8 @@ module TestHostJson =
                 Outcome.ParseError (m.Groups.["message"].Value, int m.Groups.["offset"].Value)
             elif r.Reason.Contains "where the host expects a JSON object" then
                 Outcome.NotAnObject
+            elif r.Reason.Contains "could not get the size of the file" then
+                Outcome.CouldNotRead
             else
                 failwith $"unexpected rejection: %s{r.Reason}"
         | other -> failwith $"unrecognised parse outcome %O{other}"
@@ -198,11 +202,24 @@ module TestHostJson =
 
             let trace = File.ReadAllText traceFile
             let m = parseFailure.Match trace
+            // Every host logs this once it has read the runtimeconfig, whether or not it then found it valid; without
+            // it, the host stopped somewhere this oracle does not understand.
+            let finished =
+                trace.Contains (
+                    // The host logs the path with symbolic links resolved, so look for this run's directory by name.
+                    Path.GetFileName dir
+                    + string Path.DirectorySeparatorChar
+                    + "app.runtimeconfig.json] is valid=["
+                )
 
-            if m.Success then
+            if not finished then
+                failwith $"the host never finished reading the runtimeconfig:\n%s{trace}"
+            elif m.Success then
                 Outcome.ParseError (m.Groups.["message"].Value.TrimEnd (), int m.Groups.["offset"].Value)
             elif trace.Contains "Expected a JSON object" then
                 Outcome.NotAnObject
+            elif trace.Contains "Failed to get size of file [" then
+                Outcome.CouldNotRead
             elif
                 trace.Contains "Failed to parse file ["
                 || trace.Contains "Cannot use file stream"
@@ -1088,10 +1105,10 @@ module TestHostJson =
         complete.Length |> shouldEqual 4096
         ourOutcome HostPlatform.Unix complete |> shouldEqual Outcome.Parsed
 
-    /// The deepest nesting the reader vouches for is read, and the generations compared, on a thread with little
-    /// stack: the depth limit is there to protect the caller as well as to stay within what the host can read.
+    /// The deepest nesting the reader vouches for is read, and the generations compared, on a thread with .NET's
+    /// default stack size.
     [<Test>]
-    let ``nesting to the deepest vouched for is read on a small stack`` () =
+    let ``nesting to the deepest vouched for is read on an ordinary stack`` () =
         let file =
             utf8 (
                 "{\"k\": "
@@ -1104,11 +1121,42 @@ module TestHostJson =
         let mutable outcome = None
 
         let thread =
-            Threading.Thread ((fun () -> outcome <- Some (ourOutcome HostPlatform.Unix file)), 512 * 1024)
+            Threading.Thread (
+                (fun () -> outcome <- Some (HostJson.Parse (file, HostPlatform.Unix, pageSize))),
+                1536 * 1024
+            )
 
         thread.Start ()
         thread.Join ()
-        outcome |> shouldEqual (Some Outcome.Parsed)
+
+        match outcome with
+        | Some (:? HostJsonParse.Parsed) -> ()
+        | other -> failwith $"expected a parse, got %O{other}"
+
+    /// However little stack the caller has left, the reader gives an answer rather than overflowing it: where it runs
+    /// short, it says so.
+    [<TestCase(96)>]
+    [<TestCase(160)>]
+    [<TestCase(256)>]
+    let ``the reader does not overflow a small stack`` (kib : int) =
+        let file =
+            utf8 (String.replicate HostJson.MaxDepth "[" + String.replicate HostJson.MaxDepth "]")
+
+        let mutable outcome = None
+
+        let thread =
+            Threading.Thread (
+                (fun () -> outcome <- Some (HostJson.Parse (file, HostPlatform.Unix, pageSize))),
+                kib * 1024
+            )
+
+        thread.Start ()
+        thread.Join ()
+
+        match outcome with
+        | Some (:? HostJsonParse.Rejected as r) -> r.Reason |> shouldContainText "expects a JSON object"
+        | Some (:? HostJsonParse.Unknowable as u) -> u.Reason |> shouldContainText "stack"
+        | other -> failwith $"unexpected outcome %O{other}"
 
     /// rapidjson converts a 64-bit unsigned integer to a double with the C++ compiler's conversion, which rounds once,
     /// to nearest with ties to even; .NET's own parsing of the decimal is the oracle for that.
@@ -1168,6 +1216,32 @@ module TestHostJson =
             | other -> failwith $"unexpected outcome %A{other} for %A{reader}"
 
         ourOutcome HostPlatform.Unix file |> shouldEqual Outcome.Unknowable
+        assertEveryHostAgrees file
+
+    /// hostfxr 7 to 9 read three bytes to look for a byte-order mark whenever a file starts with EF; when the file is
+    /// shorter than that, the read leaves their stream failed, and they cannot get the file's size.
+    [<TestCase("EF", "Invalid value.", 1)>]
+    [<TestCase("EF BB", "Invalid value.", 2)>]
+    let ``hostfxr 7 to 9 cannot read a file which is the start of a byte-order mark``
+        (bytes : string, hostfxr10 : string, hostfxr11Offset : int)
+        =
+        let file = Convert.FromHexString (bytes.Replace (" ", ""))
+
+        ourOutcomeAs HostJsonReader.Net7To8 HostPlatform.Unix file
+        |> shouldEqual Outcome.CouldNotRead
+
+        ourOutcomeAs HostJsonReader.Net9 HostPlatform.Unix file
+        |> shouldEqual Outcome.CouldNotRead
+
+        ourOutcomeAs HostJsonReader.Net10 HostPlatform.Unix file
+        |> shouldEqual (Outcome.ParseError (hostfxr10, 0))
+
+        ourOutcomeAs HostJsonReader.Net11 HostPlatform.Unix file
+        |> shouldEqual (Outcome.ParseError ("The document is empty.", hostfxr11Offset))
+
+        HostJson.Parse (file, HostPlatform.Unix, pageSize) :? HostJsonParse.Rejected
+        |> shouldEqual true
+
         assertEveryHostAgrees file
 
     /// On Windows, hostfxr 7 to 9 read the file through a text-mode stream, which may stop at a Ctrl-Z. A parse which
