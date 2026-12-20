@@ -26,6 +26,7 @@
     <Compile Include="DotnetRuntime.cs" />
     <Compile Include="FrameworkResolution.cs" />
     <Compile Include="FxVersion.cs" />
+    <Compile Include="HostJson.cs" />
     <Compile Include="InteropStructs.cs"/>
     <Compile Include="ResolvedFramework.cs"/>
     <Compile Include="Boilerplate.cs"/>

@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Text.Json;
 
 namespace WoofWare.DotnetRuntimeLocator;
 
@@ -42,7 +41,8 @@ public static partial class DotnetRuntime
     ///         resolved in turn. Two references to one framework are reconciled as hostfxr reconciles them, restarting
     ///         the walk when a later reference asks for a higher version than an earlier one was resolved at.
     ///         Runtimeconfig files are read as hostfxr reads them, not as <see cref="DeserializeRuntimeConfig" />
-    ///         does: property names are case-sensitive, the first of two equal names counts, and comments are allowed.
+    ///         does: byte for byte with the host's own JSON reader's rules, so property names are case-sensitive, the
+    ///         first of two equal names counts, and comments are allowed.
     ///     </para>
     ///     <para>
     ///         The answer is in the order of hostfxr's own list, less the application, which hostfxr puts first. A
@@ -68,9 +68,11 @@ public static partial class DotnetRuntime
     ///         the chosen framework which differ only in build metadata; a version (requested, or installed for a
     ///         framework whose versions hostfxr ranks) with a numeric prerelease identifier wider than 32 bits; a link
     ///         whose target ends in `/` but is not a directory; a path (to the DLL, the `dotnet` binary or a
-    ///         runtimeconfig) through more symbolic links than the lowest platform's realpath follows; and a few
-    ///         malformed values on which hostfxr's behaviour is undefined, such as a framework name which is not a
-    ///         string.
+    ///         runtimeconfig) through more symbolic links than the lowest platform's realpath follows; a runtimeconfig
+    ///         nested more than a thousand levels deep, where the host's own reader may run out of stack, or one which
+    ///         ends, unfinished, exactly at a page boundary, where the host's reader runs off the end of the file; a
+    ///         framework name which is not UTF-8 or which holds a NUL; and a few malformed values on which hostfxr's
+    ///         behaviour is undefined, such as a framework name which is not a string.
     ///     </para>
     ///     <para>
     ///         Framework names are compared ordinally, so on a case-insensitive filesystem a reference which spells
@@ -371,44 +373,40 @@ public static partial class DotnetRuntime
     {
         var devPath = path.Substring(0, path.Length - ".json".Length) + ".dev.json";
 
-        // hostfxr reads the dev file first, and ignores it if it cannot parse it.
-        if (TryReadHostJson(devPath, out var devDocument, out _) && devDocument is not null)
-            using (devDocument)
-            {
-                if (FirstMember(devDocument.RootElement, "runtimeOptions") is { ValueKind: JsonValueKind.Object } devOptions)
+        // hostfxr reads the dev file first, and ignores it if it cannot read or parse it.
+        switch (ReadHostJson(devPath))
+        {
+            case HostJsonFile.Unknowable unknowable:
+                return new ConfigForResolution.Unsupported(unknowable.Reason);
+            case HostJsonFile.Parsed { Root: var devRoot }:
+                if (devRoot.FirstMember("runtimeOptions") is HostJsonValue.Object devOptions)
                     // On Windows the tfm decides whether hostfxr may do multi-level lookup.
-                    foreach (var name in OperatingSystem.IsWindows() ? DevResolutionProperties.Append("tfm") : DevResolutionProperties)
-                        if (FirstMember(devOptions, name) is not null)
+                    foreach (var name in OperatingSystem.IsWindows()
+                                 ? DevResolutionProperties.Append("tfm")
+                                 : DevResolutionProperties)
+                        if (devOptions.FirstMember(name) is not null)
                             return new ConfigForResolution.Unsupported(
                                 $"The runtimeconfig.dev.json at {devPath} sets `{name}`, which affects framework resolution, and this library does not model a runtimeconfig.dev.json.");
-            }
-
-        if (!TryReadHostJson(path, out var document, out var failure))
-            return new ConfigForResolution.Invalid(failure!);
-
-        // hostfxr's runtime_config_t::ensure_parsed: "Not existing is not an error."
-        if (document is null) return new ConfigForResolution.Absent();
-
-        using (document)
-        {
-            return ParseConfig(document.RootElement, path);
+                break;
         }
+
+        return ReadHostJson(path) switch
+        {
+            // hostfxr's runtime_config_t::ensure_parsed: "Not existing is not an error."
+            HostJsonFile.Absent => new ConfigForResolution.Absent(),
+            HostJsonFile.Invalid invalid => new ConfigForResolution.Invalid(invalid.Reason),
+            HostJsonFile.Unknowable unknowable => new ConfigForResolution.Unsupported(unknowable.Reason),
+            HostJsonFile.Parsed parsed => ParseConfig(parsed.Root, path),
+            var other => throw new InvalidOperationException($"unrecognised file outcome {other}")
+        };
     }
 
     /// <summary>
-    ///     Read the file at <paramref name="path" /> as hostfxr's <c>json_parser_t::parse_file</c> reads it: UTF-8,
-    ///     after an optional byte-order mark; comments allowed; anything after the first value ignored; and the value
-    ///     an object.
+    ///     Read the file at <paramref name="path" /> as hostfxr's <c>json_parser_t::parse_file</c> reads it, having
+    ///     found it as hostfxr finds it.
     /// </summary>
-    /// <param name="path">The file to read.</param>
-    /// <param name="document">The parsed file, or null when there is no such file. The caller disposes it.</param>
-    /// <param name="failure">Why hostfxr could not read the file, when this returns false.</param>
-    /// <returns>False when the file exists and hostfxr could not read it.</returns>
-    private static bool TryReadHostJson(string path, out JsonDocument? document, out string? failure)
+    private static HostJsonFile ReadHostJson(string path)
     {
-        document = null;
-        failure = null;
-
         // hostfxr asks realpath whether the file exists, and reads a failure (a link to nothing, a component which is
         // not a directory) as the file not existing. realpath follows a link's `..` from the link's target; .NET's
         // ResolveLinkTarget collapses it lexically, so the path is resolved here as realpath resolves it. A path
@@ -416,16 +414,13 @@ public static partial class DotnetRuntime
         // such links to follow.
         var real = OperatingSystem.IsWindows() ? Path.GetFullPath(path) : RealPath(path);
 
-        if (real is null) return true;
+        if (real is null) return new HostJsonFile.Absent();
 
         // A directory satisfies realpath; then hostfxr fails to read it.
         if (Directory.Exists(real))
-        {
-            failure = $"hostfxr cannot read {path}, which is a directory.";
-            return false;
-        }
+            return new HostJsonFile.Invalid($"hostfxr cannot read {path}, which is a directory.");
 
-        if (!File.Exists(real)) return true;
+        if (!File.Exists(real)) return new HostJsonFile.Absent();
 
         byte[] bytes;
         try
@@ -434,257 +429,64 @@ public static partial class DotnetRuntime
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            failure = $"hostfxr cannot read {path}: {e.Message}";
-            return false;
+            return new HostJsonFile.Invalid($"hostfxr cannot read {path}: {e.Message}");
         }
 
-        var start = bytes is [0xEF, 0xBB, 0xBF, ..] ? 3 : 0;
-        var reader = new Utf8JsonReader(bytes.AsSpan(start),
-            // rapidjson sets no depth limit.
-            new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip, MaxDepth = int.MaxValue });
-
-        JsonDocument parsed;
-        try
+        return HostJson.Parse(bytes, HostJson.CurrentPlatform) switch
         {
-            // ParseValue reads one value and leaves the rest, as rapidjson's kParseStopWhenDoneFlag does.
-            parsed = JsonDocument.ParseValue(ref reader);
-        }
-        catch (JsonException e)
-        {
-            // The reader stopped somewhere unknown, so look at the whole file for what the two readers treat
-            // differently; if it holds none of it, hostfxr fails too.
-            var divergence = ReaderDivergence(bytes, start, bytes.Length, path);
-            if (divergence is not null) throw new NotSupportedException(divergence);
-
-            failure = $"hostfxr cannot parse {path} as JSON: {e.Message}";
-            return false;
-        }
-
-        // Only the bytes the value took count: hostfxr ignores whatever follows it.
-        var consumedEnd = start + (int)reader.BytesConsumed;
-
-        // rapidjson's input ends at a raw NUL. The value's closing brace is its last consumed byte, so a NUL among
-        // those bytes cuts the value short, wherever it is (System.Text.Json skips one in a comment), and hostfxr
-        // cannot parse the file.
-        if (Array.IndexOf(bytes, (byte)0, start, consumedEnd - start) >= 0)
-        {
-            parsed.Dispose();
-            failure = $"hostfxr cannot parse {path} as JSON: it holds a NUL byte, at which rapidjson's input ends.";
-            return false;
-        }
-
-        var consumedDivergence = ReaderDivergence(bytes, start, consumedEnd, path);
-        if (consumedDivergence is not null)
-        {
-            parsed.Dispose();
-            throw new NotSupportedException(consumedDivergence);
-        }
-
-        if (parsed.RootElement.ValueKind != JsonValueKind.Object)
-        {
-            parsed.Dispose();
-            failure = $"hostfxr cannot read {path}: it is not a JSON object.";
-            return false;
-        }
-
-        if (FirstRapidJsonError(parsed.RootElement) is { } error)
-        {
-            parsed.Dispose();
-            failure = $"hostfxr cannot parse {path} as JSON: {error}";
-            return false;
-        }
-
-        document = parsed;
-        return true;
+            HostJsonParse.Parsed parsed => new HostJsonFile.Parsed(parsed.Root),
+            HostJsonParse.Rejected rejected => new HostJsonFile.Invalid(
+                $"hostfxr cannot parse {path}: {rejected.Reason}"),
+            HostJsonParse.Unknowable unknowable => new HostJsonFile.Unknowable(
+                $"Whether hostfxr can read {path} is not known: {unknowable.Reason}"),
+            var other => throw new InvalidOperationException($"unrecognised parse outcome {other}")
+        };
     }
 
     /// <summary>
-    ///     Why rapidjson and System.Text.Json may read <paramref name="bytes" /> between <paramref name="start" /> and
-    ///     <paramref name="end" /> differently, or null if they read it alike.
+    ///     What reading one runtimeconfig file from disk came to. This is
+    ///     <c>type HostJsonFile = | Absent | Invalid of string | Unknowable of string | Parsed of HostJsonValue.Object</c>.
     /// </summary>
-    /// <remarks>
-    ///     rapidjson on Unix does not check that the bytes are UTF-8, and on Windows converts them to UTF-16, where
-    ///     System.Text.Json refuses to decode a string which is not UTF-8. A first token which is not UTF-8 (a UTF-16
-    ///     file, say) both reject at once, so nothing after it is a divergence. rapidjson ends a <c>//</c> comment only at a line
-    ///     feed, where System.Text.Json also ends it at a lone carriage return, and fails on U+2028 and U+2029 in it. A
-    ///     lone carriage return can only be whitespace or in a comment, so every one counts; U+2028 and U+2029 count
-    ///     wherever they are, which is wider than needed.
-    /// </remarks>
-    private static string? ReaderDivergence(byte[] bytes, int start, int end, string path)
+    private abstract record HostJsonFile
     {
-        var invalidUtf8 = FirstInvalidUtf8(bytes, start, end);
-        if (invalidUtf8 >= 0)
-        {
-            var firstToken = start;
-            while (firstToken < end && bytes[firstToken] is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r')
-                firstToken++;
+        /// <summary>There is no such file, as hostfxr judges it.</summary>
+        public sealed record Absent : HostJsonFile;
 
-            // Both readers fail on the first token, so nothing after it matters.
-            if (invalidUtf8 == firstToken) return null;
+        /// <summary>hostfxr cannot read or parse the file, for this reason.</summary>
+        public sealed record Invalid(string Reason) : HostJsonFile;
 
-            return
-                $"The file {path} is not UTF-8. hostfxr's handling of that depends on the platform, and this library does not model it.";
-        }
+        /// <summary>Whether hostfxr can read the file is not known, for this reason.</summary>
+        public sealed record Unknowable(string Reason) : HostJsonFile;
 
-        for (var i = start; i < end; i++)
-        {
-            if (bytes[i] == (byte)'\r' && (i + 1 == end || bytes[i + 1] != (byte)'\n'))
-                return
-                    $"The file {path} holds a carriage return not followed by a line feed, which rapidjson and System.Text.Json read differently inside a comment.";
-
-            if (bytes[i] == 0xE2 && i + 2 < end && bytes[i + 1] == 0x80 && bytes[i + 2] is 0xA8 or 0xA9)
-                return
-                    $"The file {path} holds U+2028 or U+2029, which rapidjson and System.Text.Json read differently inside a comment.";
-        }
-
-        return null;
+        /// <summary>hostfxr reads the file as this object.</summary>
+        public sealed record Parsed(HostJsonValue.Object Root) : HostJsonFile;
     }
 
     /// <summary>
-    ///     The index of the first byte of <paramref name="bytes" /> from <paramref name="start" /> up to
-    ///     <paramref name="end" /> which is not part of well-formed UTF-8, or -1.
+    ///     The text of the string <paramref name="value" />, or a description of why hostfxr's use of it is not
+    ///     modelled: it holds a NUL, at which hostfxr's C strings stop, or it is not UTF-8, which hostfxr on Unix uses
+    ///     as raw bytes.
     /// </summary>
-    private static int FirstInvalidUtf8(byte[] bytes, int start, int end)
+    private static (string? Text, string? Unmodelled) StringForHostfxr(HostString value)
     {
-        var span = bytes.AsSpan(start, end - start);
-        while (!span.IsEmpty)
-        {
-            var status = System.Text.Rune.DecodeFromUtf8(span, out _, out var consumed);
-            if (status != System.Buffers.OperationStatus.Done) return end - span.Length;
-            span = span.Slice(consumed);
-        }
-
-        return -1;
-    }
-
-    /// <summary>
-    ///     Why rapidjson would reject <paramref name="element" />, which System.Text.Json accepted, or null: a number
-    ///     too big for a double, or a string (or property name) holding an unpaired surrogate escape.
-    /// </summary>
-    /// <exception cref="NotSupportedException">
-    ///     A number has an exponent large enough that rapidjson's own exponent limits, which are not modelled, may
-    ///     decide.
-    /// </exception>
-    private static string? FirstRapidJsonError(JsonElement element)
-    {
-        // An explicit stack, so that a deeply nested file cannot exhaust ours.
-        var pending = new Stack<JsonElement>();
-        pending.Push(element);
-        while (pending.Count > 0)
-        {
-            var next = pending.Pop();
-            switch (next.ValueKind)
-            {
-                case JsonValueKind.Object:
-                    foreach (var property in next.EnumerateObject())
-                    {
-                        if (HasUnpairedSurrogate(property)) return "a property name holds an unpaired surrogate escape.";
-                        pending.Push(property.Value);
-                    }
-
-                    break;
-                case JsonValueKind.String:
-                    if (HasUnpairedSurrogate(next)) return "a string holds an unpaired surrogate escape.";
-                    break;
-                case JsonValueKind.Array:
-                    foreach (var item in next.EnumerateArray()) pending.Push(item);
-                    break;
-                case JsonValueKind.Number:
-                    var raw = next.GetRawText();
-                    var exponent = raw.IndexOfAny(['e', 'E']);
-                    var exponentDigits = exponent < 0 ? "" : raw.Substring(exponent + 1).TrimStart('+', '-').TrimStart('0');
-                    if (exponentDigits.Length > 3 || (exponentDigits.Length == 3 && int.Parse(exponentDigits) >= 300))
-                        throw new NotSupportedException(
-                            $"The number {raw} has an exponent large enough that rapidjson's exponent limits, which this library does not model, decide whether hostfxr accepts it.");
-                    // rapidjson rejects a significand too big for a double before it applies any exponent.
-                    var significandEnd = raw.IndexOfAny(['.', 'e', 'E']);
-                    var significand = significandEnd < 0 ? raw : raw.Substring(0, significandEnd);
-                    if (!double.TryParse(raw, System.Globalization.NumberStyles.Float,
-                            System.Globalization.CultureInfo.InvariantCulture, out var value)
-                        || double.IsInfinity(value)
-                        || double.IsInfinity(double.Parse(significand, System.Globalization.NumberStyles.Float,
-                            System.Globalization.CultureInfo.InvariantCulture)))
-                        return $"the number {raw} is too big for a double.";
-                    break;
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    ///     Whether the string <paramref name="element" /> holds a surrogate escape without its pair.
-    /// </summary>
-    private static bool HasUnpairedSurrogate(JsonElement element)
-    {
-        try
-        {
-            return HasUnpairedSurrogate(element.GetString()!);
-        }
-        catch (InvalidOperationException)
-        {
-            // System.Text.Json refuses to decode an unpaired surrogate escape at all.
-            return true;
-        }
-    }
-
-    /// <summary>
-    ///     Whether the name of <paramref name="property" /> holds a surrogate escape without its pair.
-    /// </summary>
-    private static bool HasUnpairedSurrogate(JsonProperty property)
-    {
-        try
-        {
-            return HasUnpairedSurrogate(property.Name);
-        }
-        catch (InvalidOperationException)
-        {
-            return true;
-        }
-    }
-
-    private static bool HasUnpairedSurrogate(string s)
-    {
-        for (var i = 0; i < s.Length; i++)
-        {
-            if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
-            {
-                i++;
-                continue;
-            }
-
-            if (char.IsSurrogate(s[i])) return true;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    ///     The value of the first property of <paramref name="obj" /> named exactly <paramref name="name" />, as
-    ///     rapidjson's <c>FindMember</c> finds it, or null if there is none.
-    /// </summary>
-    private static JsonElement? FirstMember(JsonElement obj, string name)
-    {
-        foreach (var property in obj.EnumerateObject())
-            if (string.Equals(property.Name, name, StringComparison.Ordinal))
-                return property.Value;
-
-        return null;
+        if (value.ContainsNul) return (null, "holding NUL");
+        if (value.Text is null) return (null, "which is not UTF-8");
+        return (value.Text, null);
     }
 
     /// <summary>
     ///     hostfxr's <c>runtime_config_t::parse_opts</c> over the runtimeconfig <paramref name="root" />, as far as it
     ///     concerns framework resolution.
     /// </summary>
-    private static ConfigForResolution ParseConfig(JsonElement root, string path)
+    private static ConfigForResolution ParseConfig(HostJsonValue.Object root, string path)
     {
-        if (FirstMember(root, "runtimeOptions") is not { } options)
+        if (root.FirstMember("runtimeOptions") is not { } optionsValue)
             return new ConfigForResolution.Invalid($"The runtimeconfig at {path} has no `runtimeOptions`.");
 
-        if (options.ValueKind == JsonValueKind.Null)
+        if (optionsValue is HostJsonValue.Null)
             return new ConfigForResolution.Present(new HostRuntimeConfig(false, [], null));
 
-        if (options.ValueKind != JsonValueKind.Object)
+        if (optionsValue is not HostJsonValue.Object options)
             return new ConfigForResolution.Invalid(
                 $"The runtimeconfig at {path} has a `runtimeOptions` which is not an object.");
 
@@ -696,18 +498,17 @@ public static partial class DotnetRuntime
                 $"The runtimeconfig at {path} has {what}, on which hostfxr's behaviour is undefined.");
         }
 
-        if (FirstMember(options, "configProperties") is { } properties
-            && properties.ValueKind != JsonValueKind.Object)
+        if (options.FirstMember("configProperties") is not null and not HostJsonValue.Object)
             return Undefined("a `configProperties` which is not an object");
 
-        if (FirstMember(options, "additionalProbingPaths") is { } probePaths)
+        if (options.FirstMember("additionalProbingPaths") is { } probePaths)
         {
-            if (probePaths.ValueKind == JsonValueKind.Array)
+            if (probePaths is HostJsonValue.Array probeArray)
             {
-                if (probePaths.EnumerateArray().Any(p => p.ValueKind != JsonValueKind.String))
+                if (probeArray.Items.Any(p => p is not HostJsonValue.String))
                     return Undefined("an `additionalProbingPaths` entry which is not a string");
             }
-            else if (probePaths.ValueKind != JsonValueKind.String)
+            else if (probePaths is not HostJsonValue.String)
             {
                 return new ConfigForResolution.Invalid(
                     $"The runtimeconfig at {path} has an `additionalProbingPaths` which is neither a string nor an array.");
@@ -715,38 +516,42 @@ public static partial class DotnetRuntime
         }
 
         var policy = RollForward.Minor;
-        if (FirstMember(options, "rollForward") is { } rollForward)
+        if (options.FirstMember("rollForward") is { } rollForward)
         {
-            if (rollForward.ValueKind != JsonValueKind.String)
+            if (rollForward is not HostJsonValue.String { Value: var rollForwardString })
                 return Undefined("a `rollForward` which is not a string");
 
             // hostfxr reads strings up to a NUL.
-            if (rollForward.GetString()!.Contains('\0')) return Undefined("a `rollForward` holding NUL");
-            var parsed = ParseRollForwardName(rollForward.GetString()!);
+            if (rollForwardString.ContainsNul) return Undefined("a `rollForward` holding NUL");
+
+            // hostfxr compares the bytes with strcasecmp, so bytes which are not UTF-8 name no policy.
+            var parsed = rollForwardString.Text is null ? null : ParseRollForwardName(rollForwardString.Text);
             if (parsed is null)
                 return new ConfigForResolution.Invalid(
-                    $"The runtimeconfig at {path} has the `rollForward` '{rollForward.GetString()}', which is not a policy name.");
+                    $"The runtimeconfig at {path} has the `rollForward` '{rollForwardString}', which is not a policy name.");
 
             policy = parsed.Value;
         }
 
         foreach (var unmodelled in new[] { "applyPatches", "rollForwardOnNoCandidateFx" })
-            if (FirstMember(options, unmodelled) is not null)
+            if (options.FirstMember(unmodelled) is not null)
                 return new ConfigForResolution.Unsupported(
                     $"The runtimeconfig at {path} sets `{unmodelled}`, which hostfxr honours and this library does not model.");
 
         string? tfm = null;
-        if (FirstMember(options, "tfm") is { } tfmValue)
+        if (options.FirstMember("tfm") is { } tfmValue)
         {
-            if (tfmValue.ValueKind != JsonValueKind.String) return Undefined("a `tfm` which is not a string");
-            if (tfmValue.GetString()!.Contains('\0')) return Undefined("a `tfm` holding NUL");
-            tfm = tfmValue.GetString();
+            if (tfmValue is not HostJsonValue.String { Value: var tfmString })
+                return Undefined("a `tfm` which is not a string");
+            if (tfmString.ContainsNul) return Undefined("a `tfm` holding NUL");
+            // Only Windows reads the tfm, to decide on multi-level lookup, and there a string is always UTF-8.
+            tfm = tfmString.Text;
         }
 
         var frameworkDependent = false;
         var references = new List<FrameworkReference>();
 
-        if (FirstMember(options, "framework") is { } single)
+        if (options.FirstMember("framework") is { } single)
         {
             frameworkDependent = true;
             var (reference, failure) = ParseReference(single, policy, path, Undefined);
@@ -754,12 +559,13 @@ public static partial class DotnetRuntime
             references.Add(reference!);
         }
 
-        if (FirstMember(options, "frameworks") is { } array)
+        if (options.FirstMember("frameworks") is { } array)
         {
             frameworkDependent = true;
-            if (array.ValueKind != JsonValueKind.Array) return Undefined("a `frameworks` which is not an array");
+            if (array is not HostJsonValue.Array frameworksArray)
+                return Undefined("a `frameworks` which is not an array");
 
-            foreach (var element in array.EnumerateArray())
+            foreach (var element in frameworksArray.Items)
             {
                 var (reference, failure) = ParseReference(element, policy, path, Undefined);
                 if (failure is not null) return failure;
@@ -770,19 +576,19 @@ public static partial class DotnetRuntime
             }
         }
 
-        if (FirstMember(options, "includedFrameworks") is { } included)
+        if (options.FirstMember("includedFrameworks") is { } included)
         {
             if (frameworkDependent)
                 return new ConfigForResolution.Invalid(
                     $"The runtimeconfig at {path} has both `framework`/`frameworks` and `includedFrameworks`.");
 
-            if (included.ValueKind != JsonValueKind.Array)
+            if (included is not HostJsonValue.Array includedArray)
                 return Undefined("an `includedFrameworks` which is not an array");
 
             var names = new List<string>();
-            foreach (var element in included.EnumerateArray())
+            foreach (var element in includedArray.Items)
             {
-                var (name, failure) = ParseNameAndVersion(element, path, Undefined);
+                var (name, _, failure) = ParseNameAndVersion(element, path, Undefined);
                 if (failure is not null) return failure;
                 if (names.Contains(name!, StringComparer.Ordinal))
                     return new ConfigForResolution.Invalid(
@@ -795,57 +601,62 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
-    ///     The name of the framework reference <paramref name="element" />, checking that it has a string name and a
-    ///     string version, as hostfxr's <c>parse_framework</c> does first.
+    ///     The name and version of the framework reference <paramref name="element" />, checking that it has a string
+    ///     name and a string version, as hostfxr's <c>parse_framework</c> does first.
     /// </summary>
-    private static (string? Name, ConfigForResolution? Failure) ParseNameAndVersion(JsonElement element, string path,
-        Func<string, ConfigForResolution> undefined)
+    private static (string? Name, string? Version, ConfigForResolution? Failure) ParseNameAndVersion(
+        HostJsonValue element, string path, Func<string, ConfigForResolution> undefined)
     {
-        if (element.ValueKind != JsonValueKind.Object)
-            return (null, undefined("a framework reference which is not an object"));
+        if (element is not HostJsonValue.Object reference)
+            return (null, null, undefined("a framework reference which is not an object"));
 
-        if (FirstMember(element, "name") is not { } name)
-            return (null,
+        if (reference.FirstMember("name") is not { } nameValue)
+            return (null, null,
                 new ConfigForResolution.Invalid($"The runtimeconfig at {path} has a framework reference with no `name`."));
-        if (name.ValueKind != JsonValueKind.String) return (null, undefined("a framework name which is not a string"));
-        if (name.GetString()!.Contains('\0')) return (null, undefined("a framework name holding NUL"));
+        if (nameValue is not HostJsonValue.String { Value: var nameString })
+            return (null, null, undefined("a framework name which is not a string"));
+        var (name, nameUnmodelled) = StringForHostfxr(nameString);
+        if (nameUnmodelled is not null)
+            return (null, null, new ConfigForResolution.Unsupported(
+                $"The runtimeconfig at {path} has a framework name {nameUnmodelled}, which hostfxr reads into a path in a way this library does not model."));
         // hostfxr puts the name into a path, so a name which is itself a path finds whatever directory it leads to.
-        if (name.GetString()!.IndexOfAny(['/', '\\']) >= 0 || name.GetString() is "." or "..")
-            return (null, new ConfigForResolution.Unsupported(
-                $"The runtimeconfig at {path} names the framework '{name.GetString()}', which hostfxr reads as a path, and this library does not model that."));
+        if (name!.IndexOfAny(['/', '\\']) >= 0 || name is "." or "..")
+            return (null, null, new ConfigForResolution.Unsupported(
+                $"The runtimeconfig at {path} names the framework '{name}', which hostfxr reads as a path, and this library does not model that."));
 
-        if (FirstMember(element, "version") is not { } version)
-            return (null, new ConfigForResolution.Invalid(
-                $"The runtimeconfig at {path} has no `version` for framework '{name.GetString()}'."));
-        if (version.ValueKind != JsonValueKind.String)
-            return (null, undefined("a framework version which is not a string"));
-        if (version.GetString()!.Contains('\0')) return (null, undefined("a framework version holding NUL"));
+        if (reference.FirstMember("version") is not { } versionValue)
+            return (null, null, new ConfigForResolution.Invalid(
+                $"The runtimeconfig at {path} has no `version` for framework '{name}'."));
+        if (versionValue is not HostJsonValue.String { Value: var versionString })
+            return (null, null, undefined("a framework version which is not a string"));
+        var (version, versionUnmodelled) = StringForHostfxr(versionString);
+        if (versionUnmodelled is not null)
+            return (null, null, undefined($"a framework version {versionUnmodelled}"));
 
-        return (name.GetString(), null);
+        return (name, version, null);
     }
 
     /// <summary>
     ///     The reference which hostfxr's <c>parse_framework</c> makes from <paramref name="element" />, in a
     ///     runtimeconfig whose own policy (or the default) is <paramref name="policy" />.
     /// </summary>
-    private static (FrameworkReference? Reference, ConfigForResolution? Failure) ParseReference(JsonElement element,
+    private static (FrameworkReference? Reference, ConfigForResolution? Failure) ParseReference(HostJsonValue element,
         RollForward policy, string path, Func<string, ConfigForResolution> undefined)
     {
-        var (name, failure) = ParseNameAndVersion(element, path, undefined);
+        var (name, version, failure) = ParseNameAndVersion(element, path, undefined);
         if (failure is not null) return (null, failure);
 
-        var version = FirstMember(element, "version")!.Value.GetString()!;
-
         // hostfxr ignores a failure to parse the version, and goes on with an empty one.
-        var parsedVersion = FxVersion.ParseOrNull(version);
+        var parsedVersion = FxVersion.ParseOrNull(version!);
         if (parsedVersion is null)
             return (null, undefined($"the framework version '{version}', which does not parse"));
 
         if (HasWidePrereleaseIdentifier(parsedVersion))
-            return (null, new ConfigForResolution.Unsupported(WidePrereleaseRefusal(version)));
+            return (null, new ConfigForResolution.Unsupported(WidePrereleaseRefusal(version!)));
 
+        var reference = (HostJsonValue.Object)element;
         foreach (var unmodelled in new[] { "rollForward", "applyPatches", "rollForwardOnNoCandidateFx" })
-            if (FirstMember(element, unmodelled) is not null)
+            if (reference.FirstMember(unmodelled) is not null)
                 return (null, new ConfigForResolution.Unsupported(
                     $"The runtimeconfig at {path} sets `{unmodelled}` on its reference to framework '{name}', which hostfxr honours and this library does not model."));
 
@@ -860,7 +671,7 @@ public static partial class DotnetRuntime
             return (null, new ConfigForResolution.Invalid(e.Message));
         }
 
-        return (FrameworkReference.Of(name!, new RequestedFramework(version, parsedVersion), effectivePolicy,
+        return (FrameworkReference.Of(name!, new RequestedFramework(version!, parsedVersion), effectivePolicy,
             RollForwardToPrereleaseFromEnv()), null);
     }
 

@@ -1335,15 +1335,17 @@ module TestResolveFrameworks =
         |> outcomeOf
         |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
 
-    /// rapidjson's exponent limits are not modelled, so a number with an exponent near them is refused.
+    /// rapidjson refuses a positive exponent past 308 (less any fraction digits) as it reads it, before it looks at
+    /// the significand, so even zero is too big for a double when spelled `0e309`.
     [<Test>]
-    let ``a number with a large exponent is refused`` () =
+    let ``a number with a large exponent is invalid even when it is zero`` () =
         let config =
-            """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "unused": 0e309, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+            """{"runtimeOptions": {"tfm": "net8.0", "unused": 0e309, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
 
-        match refusal config None with
-        | :? NotSupportedException -> ()
-        | e -> failwith $"expected NotSupportedException, got %O{e}"
+        agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
 
     /// hostfxr takes the name after the last `/` or `\`, on every platform, to name the runtimeconfig.
     [<Test>]
@@ -1457,15 +1459,17 @@ module TestResolveFrameworks =
         |> outcomeOf
         |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
 
-    /// rapidjson ends a `//` comment only at a line feed, so a lone carriage return inside one is read differently.
+    /// rapidjson ends a `//` comment only at a line feed, so a lone carriage return does not end one: here the
+    /// `framework` property is inside the comment, and the application is self-contained.
     [<Test>]
-    let ``a lone carriage return is refused`` () =
+    let ``a lone carriage return does not end a comment`` () =
         let config =
-            "{\"runtimeOptions\": {\"tfm\": \"net8.0\", \"rollForward\": \"LatestMajor\", // c\r\"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"}\n}}"
+            "{\"runtimeOptions\": {\"tfm\": \"net8.0\" // c\r, \"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"}\n}}"
 
-        match refusal config None with
-        | :? NotSupportedException -> ()
-        | e -> failwith $"expected NotSupportedException, got %O{e}"
+        agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [])
 
     /// hostfxr reads a framework name as part of a path, so a name which is a path finds whatever it leads to.
     [<Test>]
@@ -1477,20 +1481,34 @@ module TestResolveFrameworks =
         | :? NotSupportedException -> ()
         | e -> failwith $"expected NotSupportedException, got %O{e}"
 
-    /// A runtimeconfig which is not UTF-8 is refused rather than crashing the reader: hostfxr's handling of it depends
-    /// on the platform.
+    /// hostfxr off Windows copies a string's bytes without checking that they are UTF-8, so a string which is not
+    /// UTF-8, in a property nobody reads, does not matter. (On Windows it converts strings to UTF-16 as it parses, and
+    /// such a file is invalid; these tests do not run there.)
     [<Test>]
-    let ``a runtimeconfig which is not UTF-8 is refused`` () =
+    let ``a string which is not UTF-8 is read off Windows`` () =
+        let before =
+            Text.Encoding.UTF8.GetBytes """{"runtimeOptions": {"tfm": "net8.0", "unused": "x"""
+
+        let after =
+            Text.Encoding.UTF8.GetBytes """", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        agreesForRawConfig twoMajors (Array.concat [ before ; [| 0xFFuy |] ; after ]) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 8.0.1" ])
+
+    /// A framework name which is not UTF-8 is part of a path hostfxr looks up byte for byte, which is not modelled.
+    [<Test>]
+    let ``a framework name which is not UTF-8 is refused`` () =
         use dir = new TempDir ()
         let appDll = Path.Combine (dir.Path, "app.dll")
         File.WriteAllText (appDll, "not an assembly")
 
         let before =
-            Text.Encoding.UTF8.GetBytes """{"runtimeOptions": {"tfm": "net8.0", "unused": "x"""
-
-        let after =
             Text.Encoding.UTF8.GetBytes
-                """", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+                """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App"""
+
+        let after = Text.Encoding.UTF8.GetBytes """", "version": "8.0.0"}}}"""
 
         File.WriteAllBytes (
             Path.Combine (dir.Path, "app.runtimeconfig.json"),
@@ -1561,11 +1579,10 @@ module TestResolveFrameworks =
         outcomeOf ours
         |> shouldEqual (Choice1Of2 [ "Microsoft.AspNetCore.App 9.0.1" ; "Microsoft.NETCore.App 9.0.1" ])
 
-    /// rapidjson continues a `//` comment past U+2028 and U+2029 to the line feed, where System.Text.Json fails on
-    /// them. hostfxr accepts such a file, so it must be refused, not reported invalid.
+    /// rapidjson continues a `//` comment past U+2028 and U+2029 to the line feed.
     [<TestCase("\u2028")>]
     [<TestCase("\u2029")>]
-    let ``a line or paragraph separator in a comment is refused`` (separator : string) =
+    let ``a line or paragraph separator does not end a comment`` (separator : string) =
         use root = new FakeRoot ()
 
         let config =
@@ -1575,9 +1592,10 @@ module TestResolveFrameworks =
 
         root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
 
-        match runHost root.Muxer root.AppDll None None, resolveOurs root.Muxer root.AppDll None None with
-        | HostOutcome.Resolved (_ :: _), Error (:? NotSupportedException) -> ()
-        | host, ours -> failwith $"expected hostfxr to resolve and us to refuse, got %A{host} and %A{ours}"
+        let host = runHost root.Muxer root.AppDll None None
+        let ours = resolveOurs root.Muxer root.AppDll None None
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
 
     /// hostfxr stops reading after the first value, so bytes after it, however malformed, do not matter.
     [<TestCase(0xFF)>]
