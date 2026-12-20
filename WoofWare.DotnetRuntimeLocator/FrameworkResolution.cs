@@ -149,12 +149,15 @@ public static partial class DotnetRuntime
         if (!appConfig.IsFrameworkDependent) return [];
 
         // Only now, resolving the application's frameworks, does hostfxr read a major version from its tfm.
-        var tfmMajor = appConfig.Tfm is null
-            ? new TfmMajorVersion.Unknown()
-            : CompatMajorVersion(TfmUnits(appConfig.Tfm), OperatingSystem.IsWindows() ? 32 : IntPtr.Size * 8);
+        // An unsigned long is 32 bits on Windows, and elsewhere as wide as the host, which this library does not know.
+        var tfmUnits = appConfig.Tfm is null ? [] : TfmUnits(appConfig.Tfm);
+        var tfmMajor = CompatMajorVersion(tfmUnits, OperatingSystem.IsWindows() ? 32 : 64);
         if (tfmMajor is TfmMajorVersion.Overflows)
             throw new NotSupportedException(
                 $"The runtimeconfig at {configFilePath} (or its runtimeconfig.dev.json) has the `tfm` '{appConfig.Tfm}', whose major version is too large for an unsigned long: hostfxr reads it with std::stoul, which throws, and the host aborts.");
+        if (CompatMajorVersion(tfmUnits, 32) is TfmMajorVersion.Overflows)
+            throw new NotSupportedException(
+                $"The runtimeconfig at {configFilePath} (or its runtimeconfig.dev.json) has the `tfm` '{appConfig.Tfm}', whose major version is too large for a 32-bit unsigned long: hostfxr reads it with std::stoul, which throws, and the host aborts, if the host is 32-bit, and this library does not know whether it is.");
 
         if (OperatingSystem.IsWindows() && MultilevelLookupMayApply(tfmMajor))
             throw new NotSupportedException(
@@ -387,12 +390,20 @@ public static partial class DotnetRuntime
                             return new ConfigForResolution.Unsupported(
                                 $"The runtimeconfig.dev.json at {devPath} sets `{name}`, which affects framework resolution, and this library does not model a runtimeconfig.dev.json.");
 
-                    ConfigForResolution? failure;
-                    (devTfm, failure) = ReadTfm(
-                        devOptions,
-                        what => new ConfigForResolution.Unsupported(
-                            $"The runtimeconfig.dev.json at {devPath} has {what}, with which hostfxr's behaviour is undefined."));
-                    if (failure is not null) return failure;
+                    ConfigForResolution DevUndefined(string what) =>
+                        new ConfigForResolution.Unsupported(
+                            $"The runtimeconfig.dev.json at {devPath} has {what}, with which hostfxr's behaviour is undefined.");
+
+                    // hostfxr ignores the dev file's failure, but keeps what it read before failing; it reads the
+                    // tfm only if it reads on past `additionalProbingPaths`.
+                    var (readsOn, earlyFailure) = ReadOptionsBeforeRollForward(devOptions, DevUndefined);
+                    if (earlyFailure is not null) return earlyFailure;
+                    if (readsOn)
+                    {
+                        ConfigForResolution? failure;
+                        (devTfm, failure) = ReadTfm(devOptions, DevUndefined);
+                        if (failure is not null) return failure;
+                    }
                 }
 
                 break;
@@ -512,22 +523,11 @@ public static partial class DotnetRuntime
                 $"The runtimeconfig at {path} has {what}, on which hostfxr's behaviour is undefined.");
         }
 
-        if (options.FirstMember("configProperties") is not null and not HostJsonValue.Object)
-            return Undefined("a `configProperties` which is not an object");
-
-        if (options.FirstMember("additionalProbingPaths") is { } probePaths)
-        {
-            if (probePaths is HostJsonValue.Array probeArray)
-            {
-                if (probeArray.Items.Any(p => p is not HostJsonValue.String))
-                    return Undefined("an `additionalProbingPaths` entry which is not a string");
-            }
-            else if (probePaths is not HostJsonValue.String)
-            {
-                return new ConfigForResolution.Invalid(
-                    $"The runtimeconfig at {path} has an `additionalProbingPaths` which is neither a string nor an array.");
-            }
-        }
+        var (readsOn, earlyFailure) = ReadOptionsBeforeRollForward(options, Undefined);
+        if (earlyFailure is not null) return earlyFailure;
+        if (!readsOn)
+            return new ConfigForResolution.Invalid(
+                $"The runtimeconfig at {path} has an `additionalProbingPaths` which is neither a string nor an array.");
 
         var policy = RollForward.Minor;
         if (options.FirstMember("rollForward") is { } rollForward)
@@ -809,6 +809,34 @@ public static partial class DotnetRuntime
         bool IsFrameworkDependent,
         IReadOnlyList<FrameworkReference> References,
         HostString? Tfm);
+
+    /// <summary>
+    ///     What <c>runtime_config_t::parse_opts</c> makes of the options it reads first, <c>configProperties</c> and
+    ///     <c>additionalProbingPaths</c>: whether it reads on past them, or why its behaviour is undefined. It stops,
+    ///     failing, at an <c>additionalProbingPaths</c> which is neither a string nor an array.
+    /// </summary>
+    private static (bool ReadsOn, ConfigForResolution? Failure) ReadOptionsBeforeRollForward(
+        HostJsonValue.Object options,
+        Func<string, ConfigForResolution> undefined)
+    {
+        // hostfxr takes the value as an object without checking.
+        if (options.FirstMember("configProperties") is not null and not HostJsonValue.Object)
+            return (false, undefined("a `configProperties` which is not an object"));
+
+        switch (options.FirstMember("additionalProbingPaths"))
+        {
+            case null:
+            case HostJsonValue.String:
+                return (true, null);
+            case HostJsonValue.Array probeArray:
+                // hostfxr takes each element as a string without checking.
+                return probeArray.Items.Any(p => p is not HostJsonValue.String)
+                    ? (false, undefined("an `additionalProbingPaths` entry which is not a string"))
+                    : (true, null);
+            default:
+                return (false, null);
+        }
+    }
 
     /// <summary>
     ///     The <c>tfm</c> of <paramref name="options" />, if it has one, as <c>runtime_config_t::parse_opts</c>

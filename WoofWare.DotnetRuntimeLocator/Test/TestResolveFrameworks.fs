@@ -909,31 +909,48 @@ module TestResolveFrameworks =
     /// with `std::stoul`, which throws when the digits overflow an `unsigned long`: nothing catches it, and the host
     /// aborts. hostfxr skips three characters ("net", or ten for "netcoreapp") without checking them, and reads a run
     /// of digits to the end of the tfm as no version at all. The tfm it reads is the runtimeconfig.json's, or failing
-    /// that the runtimeconfig.dev.json's, since it reads both into one runtime config, the dev file first. Each tfm is
-    /// written as text with an optional `\x`-prefixed hex suffix, since it need not be UTF-8 off Windows, and "-" is
-    /// none. Where the host aborts, this library must refuse; elsewhere it must agree with the host.
-    [<TestCase("net8.0", "-", true, false)>]
-    [<TestCase("net18446744073709551615.0", "-", true, false)>]
-    [<TestCase("net18446744073709551616.0", "-", true, true)>]
-    [<TestCase("net99999999999999999999999x", "-", true, true)>]
-    [<TestCase("netcoreapp18446744073709551616.0", "-", true, true)>]
-    [<TestCase("xyz18446744073709551616-", "-", true, true)>]
-    [<TestCase("net0000000000000000000000000000008.0", "-", true, false)>]
-    [<TestCase("net18446744073709551616", "-", true, false)>]
-    [<TestCase("ne", "-", true, false)>]
-    [<TestCase("net18446744073709551616\\xFF", "-", true, true)>]
-    [<TestCase("net8.0\\xFF", "-", true, false)>]
+    /// that the runtimeconfig.dev.json's, since it reads both into one runtime config, the dev file first; though it
+    /// stops reading the dev file's options, before its tfm, at an `additionalProbingPaths` which is neither a string
+    /// nor an array. Each tfm is written as text with an optional `\x`-prefixed hex suffix, since it need not be UTF-8
+    /// off Windows, and "-" is none; `devExtra` is more of the dev file's options.
+    ///
+    /// `expected` is "agree" where this library must agree with the host; "abort" where the host aborts and this
+    /// library must refuse; "width" where whether the host aborts depends on whether it is 32- or 64-bit, which this
+    /// library does not know, so it must refuse; and "undefined" where hostfxr's behaviour is undefined, and this
+    /// library must refuse.
+    [<TestCase("net8.0", "-", "", true, "agree")>]
+    [<TestCase("net4294967295.0", "-", "", true, "agree")>]
+    [<TestCase("net4294967296.0", "-", "", true, "width")>]
+    [<TestCase("net18446744073709551615.0", "-", "", true, "width")>]
+    [<TestCase("net18446744073709551616.0", "-", "", true, "abort")>]
+    [<TestCase("net99999999999999999999999x", "-", "", true, "abort")>]
+    [<TestCase("netcoreapp18446744073709551616.0", "-", "", true, "abort")>]
+    [<TestCase("xyz18446744073709551616-", "-", "", true, "abort")>]
+    [<TestCase("net0000000000000000000000000000008.0", "-", "", true, "agree")>]
+    [<TestCase("net18446744073709551616", "-", "", true, "agree")>]
+    [<TestCase("ne", "-", "", true, "agree")>]
+    [<TestCase("net18446744073709551616\\xFF", "-", "", true, "abort")>]
+    [<TestCase("net8.0\\xFF", "-", "", true, "agree")>]
     // A self-contained application resolves no frameworks, and never reads the major version.
-    [<TestCase("net18446744073709551616.0", "-", false, false)>]
-    [<TestCase("-", "net18446744073709551616.0", false, false)>]
+    [<TestCase("net18446744073709551616.0", "-", "", false, "agree")>]
+    [<TestCase("-", "net18446744073709551616.0", "", false, "agree")>]
     // The dev file's tfm, which counts only where the runtimeconfig.json has none.
-    [<TestCase("-", "net18446744073709551616.0", true, true)>]
-    [<TestCase("net8.0", "net18446744073709551616.0", true, false)>]
-    [<TestCase("net8.0", "net11.0", true, false)>]
-    [<TestCase("-", "net8.0", true, false)>]
-    [<TestCase("-", "-", true, false)>]
+    [<TestCase("-", "net18446744073709551616.0", "", true, "abort")>]
+    [<TestCase("net8.0", "net18446744073709551616.0", "", true, "agree")>]
+    [<TestCase("net8.0", "net11.0", "", true, "agree")>]
+    [<TestCase("-", "net8.0", "", true, "agree")>]
+    [<TestCase("-", "-", "", true, "agree")>]
+    // ... and which hostfxr never reaches after an `additionalProbingPaths` it cannot read.
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": null, ", true, "agree")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": 1, ", true, "agree")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": \"/x\", ", true, "abort")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": [\"/x\"], ", true, "abort")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"configProperties\": {\"a\": 1}, ", true, "abort")>]
+    // hostfxr takes a string of each element, and an object of `configProperties`, without checking.
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": [1], ", true, "undefined")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"configProperties\": 1, ", true, "undefined")>]
     let ``a tfm whose major version overflows hostfxr's stoul is refused``
-        (mainTfm : string, devTfm : string, frameworkDependent : bool, aborts : bool)
+        (mainTfm : string, devTfm : string, devExtra : string, frameworkDependent : bool, expected : string)
         =
         if OperatingSystem.IsWindows () then
             Assert.Ignore
@@ -967,26 +984,40 @@ module TestResolveFrameworks =
                 ]
 
         let devConfig =
-            Array.concat [ ascii "{\"runtimeOptions\": {" ; tfmMember devTfm ; ascii "\"unused\": 1}}" ]
+            Array.concat
+                [
+                    ascii "{\"runtimeOptions\": {"
+                    tfmMember devTfm
+                    ascii devExtra
+                    ascii "\"unused\": 1}}"
+                ]
 
         use dir = new TempDir ()
         let appDll = Path.Combine (dir.Path, "app.dll")
         File.WriteAllText (appDll, "not an assembly")
         File.WriteAllBytes (Path.Combine (dir.Path, "app.runtimeconfig.json"), config)
         File.WriteAllBytes (Path.Combine (dir.Path, "app.runtimeconfig.dev.json"), devConfig)
-        let host = runHost realMuxer appDll None None
         let ours = resolveOurs realMuxer appDll None None
 
-        // SIGABRT, as the exit code of a process it killed.
-        let aborted = 128 + 6
-        (host = HostOutcome.Failed aborted) |> shouldEqual aborts
-
-        if aborts then
+        let refused (about : string) =
             match ours with
-            | Error (:? NotSupportedException as e) -> e.Message |> shouldContainText "tfm"
-            | other -> failwith $"hostfxr aborts, and we gave %A{other}"
-        else
-            assertAgrees host ours
+            | Error (:? NotSupportedException as e) -> e.Message |> shouldContainText about
+            | other -> failwith $"expected a refusal, and we gave %A{other}"
+
+        // The real host is this process's, and as wide.
+        let hostAborts () =
+            runHost realMuxer appDll None None = HostOutcome.Failed (128 + 6)
+
+        match expected with
+        | "agree" -> assertAgrees (runHost realMuxer appDll None None) ours
+        | "abort" ->
+            hostAborts () |> shouldEqual true
+            refused "tfm"
+        | "width" ->
+            hostAborts () |> shouldEqual (IntPtr.Size = 4)
+            refused "32"
+        | "undefined" -> refused "undefined"
+        | other -> failwith $"unknown expectation %s{other}"
 
     /// The major version hostfxr reads from a tfm, as `get_compat_major_version_from_tfm` reads it, with an
     /// `unsigned long` of either width: 32 bits on Windows, 64 on 64-bit Unix. -1 is an unknown version, and -2 an
