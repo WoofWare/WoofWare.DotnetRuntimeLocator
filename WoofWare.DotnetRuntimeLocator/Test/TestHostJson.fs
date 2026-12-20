@@ -798,6 +798,79 @@ module TestHostJson =
         | JArray items -> items |> List.map expectedTree |> TArray
         | JObject members -> members |> List.map (fun (k, v) -> k, expectedTree v) |> TObject
 
+    let rec private hostValue (json : Json) : HostJsonValue =
+        match json with
+        | JNull -> HostJsonValue.Null () :> HostJsonValue
+        | JBool b -> HostJsonValue.Boolean b
+        | JInt i -> HostJsonValue.Integer i
+        | JReal r -> HostJsonValue.Real r
+        | JString s -> HostJsonValue.String (HostString (utf8 s))
+        | JArray items -> HostJsonValue.Array (items |> List.map hostValue)
+        | JObject members ->
+            members
+            |> List.map (fun (k, v) -> Collections.Generic.KeyValuePair (HostString (utf8 k), hostValue v))
+            |> HostJsonValue.Object
+            :> HostJsonValue
+
+    /// Every value which differs from `json` in one place: a container's contents reversed, a member renamed, a
+    /// value replaced.
+    let rec private variants (json : Json) : Json list =
+        let replaced =
+            match json with
+            | JNull -> [ JBool false ; JArray [] ; JString "" ]
+            | _ -> [ JNull ]
+
+        let within =
+            match json with
+            | JArray items ->
+                [
+                    yield JArray (List.rev items)
+                    for i, item in List.indexed items do
+                        for v in variants item do
+                            yield JArray (List.updateAt i v items)
+                ]
+            | JObject members ->
+                [
+                    yield JObject (List.rev members)
+                    for i, (k, value) in List.indexed members do
+                        yield JObject (List.updateAt i (k + "x", value) members)
+
+                        for v in variants value do
+                            yield JObject (List.updateAt i (k, v) members)
+                ]
+            | _ -> []
+
+        replaced @ within
+
+    /// `Parse` compares what the generations of the reader parse by a canonical encoding, which must be equal
+    /// exactly when the values are.
+    [<Test>]
+    let ``two values share a canonical encoding exactly when they are the same`` () =
+        let genPair =
+            gen {
+                let! a = genJson
+                let! choice = Gen.choose (0, 2)
+
+                match choice with
+                | 0 -> return a, a
+                | 1 ->
+                    let! b = Gen.elements (variants a)
+                    return a, b
+                | _ ->
+                    let! b = genJson
+                    return a, b
+            }
+
+        let property (a : Json, b : Json) =
+            let same =
+                (HostJson.Canonical (hostValue a))
+                    .AsSpan()
+                    .SequenceEqual (HostJson.Canonical (hostValue b))
+
+            same |> shouldEqual (expectedTree a = expectedTree b)
+
+        Check.One (Config.QuickThrowOnFailure.WithMaxTest 2000, Prop.forAll (Arb.fromGen genPair) property)
+
     let private relaxed =
         JsonSerializerOptions (Encoder = Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
 
