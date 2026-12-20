@@ -26,7 +26,10 @@ public static partial class DotnetRuntime
     /// </summary>
     private static readonly string[] DevResolutionProperties =
     [
-        "rollForward", "applyPatches", "rollForwardOnNoCandidateFx", "framework", "frameworks", "includedFrameworks"
+        "rollForward", "applyPatches", "rollForwardOnNoCandidateFx", "framework", "frameworks", "includedFrameworks",
+        // hostfxr reads a major version from the tfm on every platform, and can abort doing so; on Windows the tfm
+        // also decides multi-level lookup.
+        "tfm"
     ];
 
     /// <summary>
@@ -148,7 +151,7 @@ public static partial class DotnetRuntime
         // `framework` or `frameworks` property, even an empty one.
         if (!appConfig.IsFrameworkDependent) return [];
 
-        if (OperatingSystem.IsWindows() && MultilevelLookupMayApply(appConfig.Tfm))
+        if (OperatingSystem.IsWindows() && MultilevelLookupMayApply(appConfig.TfmMajorVersion))
             throw new NotSupportedException(
                 $"The runtimeconfig at {configFilePath} targets '{appConfig.Tfm}', for which hostfxr on Windows may also search the global .NET installations (multi-level lookup), and this library does not model that. Setting DOTNET_MULTILEVEL_LOOKUP=0 turns it off.");
 
@@ -249,25 +252,16 @@ public static partial class DotnetRuntime
 
     /// <summary>
     ///     Whether hostfxr on Windows may search the global .NET installations for an application with target
-    ///     framework <paramref name="tfm" />: <c>runtime_config_t::get_is_multilevel_lookup_disabled</c> turns it off
+    ///     framework major version <paramref name="tfmMajor" />: <c>runtime_config_t::get_is_multilevel_lookup_disabled</c> turns it off
     ///     from .NET 7, and an unset or 1-valued DOTNET_MULTILEVEL_LOOKUP leaves it on.
     /// </summary>
-    private static bool MultilevelLookupMayApply(string? tfm)
+    private static bool MultilevelLookupMayApply(TfmMajorVersion tfmMajor)
     {
         var env = Environment.GetEnvironmentVariable("DOTNET_MULTILEVEL_LOOKUP");
         if (!string.IsNullOrEmpty(env) && !AtoiIsOne(env)) return false;
 
-        // get_compat_major_version_from_tfm, where an unknown version disables multi-level lookup.
-        if (string.IsNullOrEmpty(tfm)) return false;
-        var start = tfm.StartsWith("netcoreapp", StringComparison.Ordinal) ? "netcoreapp".Length : "net".Length;
-        if (start >= tfm.Length) return false;
-        var end = start;
-        while (end < tfm.Length && tfm[end] is >= '0' and <= '9') end++;
-        // hostfxr also reads a major version running to the end of the string as unknown.
-        if (end == start || end == tfm.Length) return false;
-        // A longer run would overflow hostfxr's std::stoul and end the process; it is not a version below 7.
-        if (end - start > 9) return false;
-        return int.Parse(tfm.AsSpan(start, end - start)) < 7;
+        // An unknown version disables multi-level lookup, as does any from 7.
+        return tfmMajor is TfmMajorVersion.Known { Value: < 7 };
     }
 
     /// <summary>
@@ -381,10 +375,7 @@ public static partial class DotnetRuntime
                 return new ConfigForResolution.Unsupported(unknowable.Reason);
             case HostJsonFile.Parsed { Root: var devRoot }:
                 if (devRoot.FirstMember("runtimeOptions") is HostJsonValue.Object devOptions)
-                    // On Windows the tfm decides whether hostfxr may do multi-level lookup.
-                    foreach (var name in OperatingSystem.IsWindows()
-                                 ? DevResolutionProperties.Append("tfm")
-                                 : DevResolutionProperties)
+                    foreach (var name in DevResolutionProperties)
                         if (devOptions.FirstMember(name) is not null)
                             return new ConfigForResolution.Unsupported(
                                 $"The runtimeconfig.dev.json at {devPath} sets `{name}`, which affects framework resolution, and this library does not model a runtimeconfig.dev.json.");
@@ -485,7 +476,8 @@ public static partial class DotnetRuntime
             return new ConfigForResolution.Invalid($"The runtimeconfig at {path} has no `runtimeOptions`.");
 
         if (optionsValue is HostJsonValue.Null)
-            return new ConfigForResolution.Present(new HostRuntimeConfig(false, [], null));
+            return new ConfigForResolution.Present(
+                new HostRuntimeConfig(false, [], null, new TfmMajorVersion.Unknown()));
 
         if (optionsValue is not HostJsonValue.Object options)
             return new ConfigForResolution.Invalid(
@@ -540,13 +532,30 @@ public static partial class DotnetRuntime
                     $"The runtimeconfig at {path} sets `{unmodelled}`, which hostfxr honours and this library does not model.");
 
         string? tfm = null;
+        TfmMajorVersion tfmMajor = new TfmMajorVersion.Unknown();
         if (options.FirstMember("tfm") is { } tfmValue)
         {
             if (tfmValue is not HostJsonValue.String { Value: var tfmString })
                 return Undefined("a `tfm` which is not a string");
             if (tfmString.ContainsNul) return Undefined("a `tfm` holding NUL");
-            // Only Windows reads the tfm, to decide on multi-level lookup, and there a string is always UTF-8.
-            tfm = tfmString.Text;
+            tfm = tfmString.ToString();
+
+            // hostfxr holds the tfm as UTF-16 on Windows, where every string is UTF-8, and as its bytes elsewhere.
+            int[] units;
+            if (OperatingSystem.IsWindows())
+            {
+                Debug.Assert(tfmString.Text is not null, "on Windows the host's reader refuses a string not UTF-8");
+                units = tfmString.Text!.Select(c => (int)c).ToArray();
+            }
+            else
+            {
+                units = tfmString.Bytes.ToArray().Select(b => (int)b).ToArray();
+            }
+
+            tfmMajor = CompatMajorVersion(units, OperatingSystem.IsWindows() ? 32 : IntPtr.Size * 8);
+            if (tfmMajor is TfmMajorVersion.Overflows)
+                return new ConfigForResolution.Unsupported(
+                    $"The runtimeconfig at {path} has the `tfm` '{tfm}', whose major version is too large for an unsigned long: hostfxr reads it with std::stoul, which throws, and the host aborts.");
         }
 
         var frameworkDependent = false;
@@ -598,7 +607,7 @@ public static partial class DotnetRuntime
             }
         }
 
-        return new ConfigForResolution.Present(new HostRuntimeConfig(frameworkDependent, references, tfm));
+        return new ConfigForResolution.Present(new HostRuntimeConfig(frameworkDependent, references, tfm, tfmMajor));
     }
 
     /// <summary>
@@ -795,11 +804,66 @@ public static partial class DotnetRuntime
     /// </summary>
     /// <param name="IsFrameworkDependent">Whether it has a <c>framework</c> or <c>frameworks</c> property.</param>
     /// <param name="References">The framework references it makes, in its order.</param>
-    /// <param name="Tfm">Its <c>tfm</c>, if it has one.</param>
+    /// <param name="Tfm">Its <c>tfm</c>, if it has one, for messages.</param>
+    /// <param name="TfmMajorVersion">The major version hostfxr reads from its <c>tfm</c>.</param>
     private sealed record HostRuntimeConfig(
         bool IsFrameworkDependent,
         IReadOnlyList<FrameworkReference> References,
-        string? Tfm);
+        string? Tfm,
+        TfmMajorVersion TfmMajorVersion);
+
+    /// <summary>
+    ///     What hostfxr's <c>runtime_config_t::get_compat_major_version_from_tfm</c> makes of a tfm. This is
+    ///     <c>type TfmMajorVersion = | Unknown | Known of uint64 | Overflows</c>.
+    /// </summary>
+    internal abstract record TfmMajorVersion
+    {
+        private TfmMajorVersion()
+        {
+        }
+
+        /// <summary>No major version: hostfxr takes the application to be for .NET 7 or later.</summary>
+        public sealed record Unknown : TfmMajorVersion;
+
+        /// <summary>This major version.</summary>
+        public sealed record Known(ulong Value) : TfmMajorVersion;
+
+        /// <summary>Digits too many for an <c>unsigned long</c>, on which <c>std::stoul</c> throws and the host aborts.</summary>
+        public sealed record Overflows : TfmMajorVersion;
+    }
+
+    /// <summary>
+    ///     <c>runtime_config_t::get_compat_major_version_from_tfm</c>, given the tfm's code units as hostfxr holds
+    ///     them, and the width of the platform's <c>unsigned long</c>. hostfxr skips "netcoreapp" if the tfm starts
+    ///     with it (exactly), and otherwise three units unchecked; then reads a run of ASCII digits, which must stop
+    ///     before the tfm ends.
+    /// </summary>
+    internal static TfmMajorVersion CompatMajorVersion(ReadOnlySpan<int> tfm, int unsignedLongBits)
+    {
+        Debug.Assert(unsignedLongBits is 32 or 64, "unsigned long is 32 or 64 bits");
+        if (tfm.Length == 0) return new TfmMajorVersion.Unknown();
+
+        const string netcoreapp = "netcoreapp";
+        var isNetcoreapp = tfm.Length >= netcoreapp.Length;
+        for (var i = 0; isNetcoreapp && i < netcoreapp.Length; i++) isNetcoreapp = tfm[i] == netcoreapp[i];
+        var start = isNetcoreapp ? netcoreapp.Length : "net".Length;
+        if (start >= tfm.Length) return new TfmMajorVersion.Unknown();
+
+        var end = start;
+        while (end < tfm.Length && tfm[end] is >= '0' and <= '9') end++;
+        if (end == start || end == tfm.Length) return new TfmMajorVersion.Unknown();
+
+        // std::stoul, which throws out_of_range past the largest unsigned long.
+        var max = unsignedLongBits == 64 ? ulong.MaxValue : uint.MaxValue;
+        UInt128 value = 0;
+        for (var i = start; i < end; i++)
+        {
+            value = value * 10 + (UInt128)(tfm[i] - '0');
+            if (value > max) return new TfmMajorVersion.Overflows();
+        }
+
+        return new TfmMajorVersion.Known((ulong)value);
+    }
 
     /// <summary>
     ///     What hostfxr would read from one runtimeconfig. This is

@@ -905,6 +905,91 @@ module TestResolveFrameworks =
     let private netCoreReference : string =
         """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
 
+    /// hostfxr reads the major version out of the tfm on every platform, with `std::stoul`, which throws when the
+    /// digits overflow an `unsigned long`: nothing catches it, and the host aborts. hostfxr skips three characters
+    /// ("net", or ten for "netcoreapp") without checking them, and reads a run of digits to the end of the tfm as no
+    /// version at all. The tfm is given as hex, since it need not be UTF-8 off Windows. Where the host aborts, this
+    /// library must refuse; elsewhere it must agree with the host.
+    [<TestCase("net8.0", false)>]
+    [<TestCase("net18446744073709551615.0", false)>]
+    [<TestCase("net18446744073709551616.0", true)>]
+    [<TestCase("net99999999999999999999999x", true)>]
+    [<TestCase("netcoreapp18446744073709551616.0", true)>]
+    [<TestCase("xyz18446744073709551616-", true)>]
+    [<TestCase("net0000000000000000000000000000008.0", false)>]
+    [<TestCase("net18446744073709551616", false)>]
+    [<TestCase("ne", false)>]
+    [<TestCase("net18446744073709551616\\xFF", true)>]
+    [<TestCase("net8.0\\xFF", false)>]
+    let ``a tfm whose major version overflows hostfxr's stoul is refused`` (tfm : string, aborts : bool) =
+        if OperatingSystem.IsWindows () then
+            Assert.Ignore
+                "unsigned long is 32 bits on Windows, and a tfm is always UTF-8 there; these cases are for Unix"
+
+        let tfmBytes =
+            match tfm.Split "\\x" with
+            | [| text ; hex |] -> Array.append (Text.Encoding.ASCII.GetBytes text) (Convert.FromHexString hex)
+            | _ -> Text.Encoding.ASCII.GetBytes tfm
+
+        let before = "{\"runtimeOptions\": {\"tfm\": \""
+
+        let after =
+            "\", \"rollForward\": \"LatestMajor\", \"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"}}}"
+
+        let config =
+            Array.concat
+                [
+                    Text.Encoding.ASCII.GetBytes before
+                    tfmBytes
+                    Text.Encoding.ASCII.GetBytes after
+                ]
+
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        File.WriteAllBytes (Path.Combine (dir.Path, "app.runtimeconfig.json"), config)
+        let host = runHost realMuxer appDll None None
+        let ours = resolveOurs realMuxer appDll None None
+
+        // SIGABRT, as the exit code of a process it killed.
+        let aborted = 128 + 6
+        (host = HostOutcome.Failed aborted) |> shouldEqual aborts
+
+        if aborts then
+            match ours with
+            | Error (:? NotSupportedException as e) -> e.Message |> shouldContainText "tfm"
+            | other -> failwith $"hostfxr aborts, and we gave %A{other}"
+        else
+            assertAgrees host ours
+
+    /// The major version hostfxr reads from a tfm, as `get_compat_major_version_from_tfm` reads it, with an
+    /// `unsigned long` of either width: 32 bits on Windows, 64 on 64-bit Unix. -1 is an unknown version, and -2 an
+    /// overflow.
+    [<TestCase("net8.0", 32, 8L)>]
+    [<TestCase("netcoreapp3.1", 32, 3L)>]
+    [<TestCase("NETCOREAPP3.1", 32, -1L)>]
+    [<TestCase("net00000000000000000000006.0", 32, 6L)>]
+    [<TestCase("net4294967295.0", 32, 4294967295L)>]
+    [<TestCase("net4294967296.0", 32, -2L)>]
+    [<TestCase("net4294967296.0", 64, 4294967296L)>]
+    [<TestCase("net18446744073709551616.0", 64, -2L)>]
+    [<TestCase("net8", 64, -1L)>]
+    [<TestCase("net.0", 64, -1L)>]
+    [<TestCase("net", 64, -1L)>]
+    [<TestCase("", 64, -1L)>]
+    [<TestCase("abc7-x", 64, 7L)>]
+    let ``hostfxr's major version of a tfm`` (tfm : string, bits : int, expected : int64) =
+        let units = tfm |> Seq.map int |> Array.ofSeq
+
+        let actual =
+            match DotnetRuntime.CompatMajorVersion (ReadOnlySpan units, bits) with
+            | :? DotnetRuntime.TfmMajorVersion.Known as k -> int64 k.Value
+            | :? DotnetRuntime.TfmMajorVersion.Unknown -> -1L
+            | :? DotnetRuntime.TfmMajorVersion.Overflows -> -2L
+            | other -> failwith $"unrecognised %O{other}"
+
+        actual |> shouldEqual expected
+
     /// Settings which hostfxr honours and which this library does not model are refused rather than ignored,
     /// because ignoring them would give an answer which is not hostfxr's.
     [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "applyPatches": false, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""")>]
