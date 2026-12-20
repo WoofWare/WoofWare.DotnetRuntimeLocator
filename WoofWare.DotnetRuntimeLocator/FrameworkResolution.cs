@@ -63,7 +63,7 @@ public static partial class DotnetRuntime
     ///         <see cref="NotSupportedException" /> rather than ignored: <c>applyPatches</c> and
     ///         <c>rollForwardOnNoCandidateFx</c>; <c>rollForward</c> on an individual framework reference;
     ///         DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX and DOTNET_DISABLE_RUNTIME_VERSIONS; a runtimeconfig.dev.json
-    ///         which sets a roll-forward setting or names frameworks (or, on Windows, sets a tfm); multi-level lookup,
+    ///         which sets a roll-forward setting or names frameworks; multi-level lookup,
     ///         which hostfxr may do on Windows for an application targeting a .NET before 7; two installed versions of
     ///         the chosen framework which differ only in build metadata; a version (requested, or installed for a
     ///         framework whose versions hostfxr ranks) with a numeric prerelease identifier wider than 32 bits; a link
@@ -71,8 +71,9 @@ public static partial class DotnetRuntime
     ///         runtimeconfig) through more symbolic links than the lowest platform's realpath follows; a runtimeconfig
     ///         nested more than a thousand levels deep, where the host's own reader may run out of stack, or one which
     ///         hostfxr 7 to 11 read differently from each other (one holding the escape of a lone low surrogate, say,
-    ///         or ending unfinished at a page boundary), since which of them reads it depends on what is installed; a
-    ///         framework name which is not UTF-8 or which holds a NUL; and a few malformed values on which hostfxr's
+    ///         or ending unfinished at what may be a page boundary for the host), since which of them reads it depends
+    ///         on what is installed; a tfm whose major version may overflow hostfxr's <c>std::stoul</c>, which aborts the
+    ///         host; a framework name which is not UTF-8 or which holds a NUL; and a few malformed values on which hostfxr's
     ///         behaviour is undefined, such as a framework name which is not a string.
     ///     </para>
     ///     <para>
@@ -457,7 +458,11 @@ public static partial class DotnetRuntime
             return new HostJsonFile.Invalid($"hostfxr cannot read {path}: {e.Message}");
         }
 
-        return HostJson.Parse(bytes, HostJson.CurrentPlatform, Environment.SystemPageSize) switch
+        // The host's page size need not be this process's: on arm64 macOS, with 16 KiB pages, an x64 host runs under
+        // Rosetta with 4 KiB pages. Every page size is a whole number of 4 KiB, so a file which may end at a page
+        // boundary for some host ends at a 4 KiB boundary, and reading as if pages were 4 KiB gives no answer
+        // wherever some host's might be past the end.
+        return HostJson.Parse(bytes, HostJson.CurrentPlatform, HostJson.SmallestPageSize) switch
         {
             HostJsonParse.Parsed parsed => new HostJsonFile.Parsed(parsed.Root),
             HostJsonParse.Rejected rejected => new HostJsonFile.Invalid(
@@ -848,9 +853,8 @@ public static partial class DotnetRuntime
     {
         if (options.FirstMember("tfm") is not { } tfmValue) return (null, null);
         if (tfmValue is not HostJsonValue.String { Value: var tfm }) return (null, undefined("a `tfm` which is not a string"));
-        // hostfxr reads strings up to a NUL.
-        if (tfm.ContainsNul) return (null, undefined("a `tfm` holding NUL"));
-        return (tfm, null);
+        // hostfxr copies the string out as a C string, up to any NUL.
+        return (tfm.TruncatedAtNul(), null);
     }
 
     /// <summary>

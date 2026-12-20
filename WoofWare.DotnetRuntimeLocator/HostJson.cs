@@ -281,6 +281,9 @@ internal static class HostJson
     /// </summary>
     private const int MaxFileLength = 100_000_000;
 
+    /// <summary>The smallest page size of any platform .NET runs on, of which every other is a whole number.</summary>
+    internal const int SmallestPageSize = 4096;
+
     /// <summary>
     ///     rapidjson's <c>escape</c> table: what each character after a backslash stands for, or 0 if it is not a
     ///     single-character escape.

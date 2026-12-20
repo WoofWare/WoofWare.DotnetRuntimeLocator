@@ -946,6 +946,11 @@ module TestResolveFrameworks =
     [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": \"/x\", ", true, "abort")>]
     [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": [\"/x\"], ", true, "abort")>]
     [<TestCase("-", "net18446744073709551616.0", "\"configProperties\": {\"a\": 1}, ", true, "abort")>]
+    // hostfxr copies the tfm out up to any NUL.
+    [<TestCase("net18446744073709551616\\u0000.0", "-", "", true, "agree")>]
+    [<TestCase("-", "net18446744073709551616\\u0000.0", "", true, "agree")>]
+    [<TestCase("net8.0", "net5.0\\u0000suffix", "", true, "agree")>]
+    [<TestCase("net18446744073709551616.0\\u0000", "-", "", true, "abort")>]
     // hostfxr takes a string of each element, and an object of `configProperties`, without checking.
     [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": [1], ", true, "undefined")>]
     [<TestCase("-", "net18446744073709551616.0", "\"configProperties\": 1, ", true, "undefined")>]
@@ -1046,6 +1051,27 @@ module TestResolveFrameworks =
             | other -> failwith $"unrecognised %O{other}"
 
         actual |> shouldEqual expected
+
+    /// hostfxr 10 can read past the end of a runtimeconfig whose length is a whole number of pages. The host's page
+    /// size need not be this process's (an x64 host under Rosetta has 4 KiB pages where arm64 macOS has 16 KiB), so a
+    /// file a whole number of 4 KiB long which the parse runs off the end of gets no answer, whatever this process's
+    /// page size.
+    [<Test>]
+    let ``an unfinished runtimeconfig a whole number of 4 KiB long is refused whatever the page size`` () =
+        let start =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}, "pad": " """
+
+        let config = start + String.replicate (4096 - start.Length) "x"
+        config.Length |> shouldEqual 4096
+
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), config)
+
+        match resolveOurs realMuxer appDll None None with
+        | Error (:? NotSupportedException as e) -> e.Message |> shouldContainText "hostfxr 10"
+        | other -> failwith $"expected a refusal, got %A{other}"
 
     /// Settings which hostfxr honours and which this library does not model are refused rather than ignored,
     /// because ignoring them would give an answer which is not hostfxr's.
