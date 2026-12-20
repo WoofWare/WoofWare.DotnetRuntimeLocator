@@ -5,7 +5,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Buffers.Binary;
+using System.IO;
 using System.Text;
+using System.Text.Unicode;
 
 namespace WoofWare.DotnetRuntimeLocator;
 
@@ -35,11 +38,16 @@ internal sealed class HostString : IEquatable<HostString>
     internal HostString(byte[] bytes)
     {
         _bytes = bytes;
-        Text = DecodeOrNull(bytes);
     }
 
-    /// <summary>The string, or null when its bytes are not well-formed UTF-8 (which the host allows only on Unix).</summary>
-    public string? Text { get; }
+    /// <summary>
+    ///     The string, or null when its bytes are not well-formed UTF-8 (which the host allows only on Unix). This is
+    ///     decoded afresh each time, rather than held, because most strings in a document are never asked for.
+    /// </summary>
+    public string? Text => Utf8.IsValid(_bytes) ? Encoding.UTF8.GetString(_bytes) : null;
+
+    /// <summary>The string's bytes, as the host holds them on Unix.</summary>
+    public ReadOnlySpan<byte> Bytes => _bytes;
 
     /// <summary>Whether this holds a NUL, at which the host's C strings stop.</summary>
     public bool ContainsNul => Array.IndexOf(_bytes, (byte)0) >= 0;
@@ -83,18 +91,6 @@ internal sealed class HostString : IEquatable<HostString>
     public override string ToString()
     {
         return Text ?? $"<not UTF-8: {Convert.ToHexString(_bytes)}>";
-    }
-
-    private static string? DecodeOrNull(byte[] bytes)
-    {
-        try
-        {
-            return new UTF8Encoding(false, true).GetString(bytes);
-        }
-        catch (DecoderFallbackException)
-        {
-            return null;
-        }
     }
 }
 
@@ -200,23 +196,6 @@ internal abstract record HostJsonValue
 
             return null;
         }
-    }
-
-    /// <summary>
-    ///     Whether <paramref name="a" /> and <paramref name="b" /> are the same value: the same kind, and the same
-    ///     contents, member names and order included.
-    /// </summary>
-    public static bool Same(HostJsonValue a, HostJsonValue b)
-    {
-        return (a, b) switch
-        {
-            (Array x, Array y) => x.Items.Count == y.Items.Count && x.Items.Zip(y.Items).All(p => Same(p.First, p.Second)),
-            (Object x, Object y) => x.Members.Count == y.Members.Count && x.Members.Zip(y.Members)
-                .All(p => p.First.Key.Equals(p.Second.Key) && Same(p.First.Value, p.Second.Value)),
-            (Array, _) or (_, Array) or (Object, _) or (_, Object) => false,
-            // The rest are records of values with value equality.
-            _ => a.Equals(b)
-        };
     }
 }
 
@@ -361,32 +340,129 @@ internal static class HostJson
     /// </param>
     public static HostJsonParse Parse(byte[] file, HostPlatform platform, int pageSize)
     {
-        var outcomes = Readers.Select(reader => (reader, outcome: ParseAs(file, platform, reader, pageSize))).ToList();
+        // Each generation's answer is kept only as a description, and a parsed document as its canonical encoding,
+        // so that only one generation's tree is alive at a time.
+        var verdicts = new List<(HostJsonReader Reader, byte[]? Canonical, string? Rejection)>();
+        HostJsonParse? newest = null;
 
-        if (outcomes.Select(o => o.outcome).OfType<HostJsonParse.Unknowable>().FirstOrDefault() is { } unknowable)
-            return unknowable;
-
-        var newest = outcomes[^1].outcome;
-        var agree = newest switch
+        foreach (var reader in Readers)
         {
-            HostJsonParse.Parsed parsed => outcomes.All(o =>
-                o.outcome is HostJsonParse.Parsed other && HostJsonValue.Same(parsed.Root, other.Root)),
-            HostJsonParse.Rejected => outcomes.All(o => o.outcome is HostJsonParse.Rejected),
-            _ => throw new InvalidOperationException($"unrecognised parse outcome {newest}")
-        };
-        if (agree) return newest;
-
-        var verdicts = outcomes
-            .GroupBy(o => o.outcome switch
+            newest = ParseAs(file, platform, reader, pageSize);
+            switch (newest)
             {
-                HostJsonParse.Parsed => "parse it",
-                HostJsonParse.Rejected rejected => $"reject it ({rejected.Reason})",
-                var other => throw new InvalidOperationException($"unrecognised parse outcome {other}")
+                case HostJsonParse.Unknowable:
+                    return newest;
+                case HostJsonParse.Parsed parsed:
+                    verdicts.Add((reader, Canonical(parsed.Root), null));
+                    break;
+                case HostJsonParse.Rejected rejected:
+                    verdicts.Add((reader, null, rejected.Reason));
+                    break;
+                default:
+                    throw new InvalidOperationException($"unrecognised parse outcome {newest}");
+            }
+        }
+
+        var first = verdicts[0].Canonical;
+        var agree = first is null
+            ? verdicts.All(v => v.Canonical is null)
+            : verdicts.All(v => v.Canonical is not null && v.Canonical.AsSpan().SequenceEqual(first));
+        if (agree) return newest!;
+
+        var described = verdicts
+            .GroupBy(v => v.Canonical switch
+            {
+                null => $"reject it ({v.Rejection})",
+                var c when first is not null && c.AsSpan().SequenceEqual(first) => "parse it",
+                _ => first is null ? "parse it" : "parse it to a different value"
             })
-            .Select(g => $"{Describe(g.Select(o => o.reader).ToList())} {g.Key}");
+            .Select(g => $"{Describe(g.Select(v => v.Reader).ToList())} {g.Key}");
 
         return new HostJsonParse.Unknowable(
-            $"The .NET host's JSON reader has changed between versions, and its versions read this file differently, so what happens depends on which hostfxr is installed: {string.Join("; ", verdicts)}.");
+            $"The .NET host's JSON reader has changed between versions, and its versions read this file differently, so what happens depends on which hostfxr is installed: {string.Join("; ", described)}.");
+    }
+
+    /// <summary>
+    ///     An encoding of <paramref name="root" /> which two values share exactly when they are the same value: the
+    ///     same kinds, contents, member names and order. It is built without recursion, so any depth the reader
+    ///     accepts can be encoded.
+    /// </summary>
+    internal static byte[] Canonical(HostJsonValue root)
+    {
+        using var output = new MemoryStream();
+        var buffer = new byte[16];
+
+        void WriteBytes(byte tag, ReadOnlySpan<byte> bytes)
+        {
+            output.WriteByte(tag);
+            BinaryPrimitives.WriteInt32LittleEndian(buffer, bytes.Length);
+            output.Write(buffer, 0, 4);
+            output.Write(bytes);
+        }
+
+        // Values still to write, and the closing marks of containers, in reverse order.
+        var pending = new Stack<object>();
+        pending.Push(root);
+
+        while (pending.Count > 0)
+            switch (pending.Pop())
+            {
+                case byte closing:
+                    output.WriteByte(closing);
+                    break;
+                case HostString key:
+                    WriteBytes((byte)'k', key.Bytes);
+                    break;
+                case HostJsonValue.Null:
+                    output.WriteByte((byte)'n');
+                    break;
+                case HostJsonValue.Boolean b:
+                    output.WriteByte(b.Value ? (byte)'t' : (byte)'f');
+                    break;
+                case HostJsonValue.Integer i:
+                    output.WriteByte((byte)'i');
+                    BinaryPrimitives.WriteInt128LittleEndian(buffer, i.Value);
+                    output.Write(buffer);
+                    break;
+                case HostJsonValue.Real r:
+                    WriteBytes((byte)'r', Encoding.ASCII.GetBytes(r.Token));
+                    break;
+                case HostJsonValue.String str:
+                    WriteBytes((byte)'s', str.Value.Bytes);
+                    break;
+                case HostJsonValue.Array a:
+                    output.WriteByte((byte)'[');
+                    pending.Push((byte)']');
+                    for (var index = a.Items.Count - 1; index >= 0; index--) pending.Push(a.Items[index]);
+                    break;
+                case HostJsonValue.Object o:
+                    output.WriteByte((byte)'{');
+                    pending.Push((byte)'}');
+                    for (var index = o.Members.Count - 1; index >= 0; index--)
+                    {
+                        pending.Push(o.Members[index].Value);
+                        pending.Push(o.Members[index].Key);
+                    }
+
+                    break;
+                case var other:
+                    throw new InvalidOperationException($"unrecognised value {other}");
+            }
+
+        return output.ToArray();
+    }
+
+    /// <summary>
+    ///     <paramref name="value" /> as the nearest double, ties to even, which is how the host's C++ converts a
+    ///     64-bit unsigned integer. .NET 8's JIT on x64 without AVX-512 converts one of 2^63 or more by converting it
+    ///     as signed and adding 2^64, which rounds twice and can differ; so this converts as the C++ compiler's own
+    ///     code does, halving the value but keeping the bit halving loses as a sticky bit, so that the signed
+    ///     conversion's single rounding is the right one, and then doubling, which is exact.
+    /// </summary>
+    internal static double ToDouble(ulong value)
+    {
+        if (value < 1UL << 63) return (long)value;
+        return (long)((value >> 1) | (value & 1)) * 2.0;
     }
 
     /// <summary>A generation of readers, or several, as the hostfxr versions they are.</summary>
@@ -1008,7 +1084,7 @@ internal static class HostJson
                 {
                     if (i64 >= limit && (i64 != limit || Peek() > lastDigit))
                     {
-                        d = i64;
+                        d = ToDouble(i64);
                         useDouble = true;
                         break;
                     }
@@ -1048,7 +1124,7 @@ internal static class HostJson
                         if (i64 != 0) significandDigit++;
                     }
 
-                    d = i64;
+                    d = ToDouble(i64);
                     useDouble = true;
                 }
 
@@ -1070,7 +1146,7 @@ internal static class HostJson
             {
                 if (!useDouble)
                 {
-                    d = use64Bit ? i64 : i;
+                    d = use64Bit ? ToDouble(i64) : i;
                     useDouble = true;
                 }
 

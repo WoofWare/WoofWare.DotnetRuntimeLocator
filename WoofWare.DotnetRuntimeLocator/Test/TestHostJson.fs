@@ -1088,6 +1088,67 @@ module TestHostJson =
         complete.Length |> shouldEqual 4096
         ourOutcome HostPlatform.Unix complete |> shouldEqual Outcome.Parsed
 
+    /// The deepest nesting the reader vouches for is read, and the generations compared, on a thread with little
+    /// stack: the depth limit is there to protect the caller as well as to stay within what the host can read.
+    [<Test>]
+    let ``nesting to the deepest vouched for is read on a small stack`` () =
+        let file =
+            utf8 (
+                "{\"k\": "
+                + String.replicate (HostJson.MaxDepth - 1) "{\"k\": "
+                + "1"
+                + String.replicate (HostJson.MaxDepth - 1) "}"
+                + "}"
+            )
+
+        let mutable outcome = None
+
+        let thread =
+            Threading.Thread ((fun () -> outcome <- Some (ourOutcome HostPlatform.Unix file)), 512 * 1024)
+
+        thread.Start ()
+        thread.Join ()
+        outcome |> shouldEqual (Some Outcome.Parsed)
+
+    /// rapidjson converts a 64-bit unsigned integer to a double with the C++ compiler's conversion, which rounds once,
+    /// to nearest with ties to even; .NET's own parsing of the decimal is the oracle for that.
+    [<Test>]
+    let ``64-bit unsigned integers are converted to the nearest double`` () =
+        let genHigh =
+            gen {
+                let! high = Gen.choose (0, Int32.MaxValue) |> Gen.map uint64
+                let! low = Gen.choose (0, Int32.MaxValue) |> Gen.map uint64
+                // Bits 0 to 10 are those a double of 2^63 or more cannot hold: force them to a tie, or just past one.
+                let! lowBits =
+                    Gen.elements [ None ; Some 0x400UL ; Some 0x401UL ; Some 0x3FFUL ; Some 0UL ; Some 0x7FFUL ]
+
+                let value = (1UL <<< 63) ||| (high <<< 32) ||| low
+
+                return
+                    match lowBits with
+                    | None -> value
+                    | Some bits -> (value &&& ~~~ 0x7FFUL) ||| bits
+            }
+
+        let gen =
+            Gen.frequency
+                [
+                    1, ArbMap.defaults |> ArbMap.generate<uint64>
+                    3, genHigh
+                    1, Gen.elements [ 0UL ; 1UL ; (1UL <<< 63) - 1UL ; 1UL <<< 63 ; UInt64.MaxValue ]
+                ]
+
+        let property (value : uint64) =
+            HostJson.ToDouble value
+            |> shouldEqual (
+                Double.Parse (
+                    value.ToString (Globalization.CultureInfo.InvariantCulture),
+                    Globalization.CultureInfo.InvariantCulture
+                )
+            )
+
+        Check.One (Config.QuickThrowOnFailure.WithMaxTest 10000, Prop.forAll (Arb.fromGen gen) property)
+
     /// hostfxr 11 reads through rapidjson's EncodedInputStream, which skips each of EF, BB and BF that comes next,
     /// after the host has already skipped a whole byte-order mark. The other generations skip only the one whole
     /// byte-order mark.
@@ -1152,6 +1213,8 @@ module TestHostJson =
     [<TestCase("17976.931348623158081452e304", true)>]
     [<TestCase("17976931.34862315908e301", false)>]
     [<TestCase("179769.31348623159041e303", false)>]
+    // An integer part of 2^63 or more, which .NET 8's JIT on x64 converts to a double by rounding twice.
+    [<TestCase("1797693134862315414400e287", true)>]
     let ``numbers too big for a double fail the document`` (number : string, parses : bool) =
         let file = $"""{{"k": %s{number}}}"""
 
