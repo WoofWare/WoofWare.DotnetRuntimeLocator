@@ -905,6 +905,174 @@ module TestResolveFrameworks =
     let private netCoreReference : string =
         """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
 
+    /// hostfxr reads the major version out of the application's tfm, when it resolves the application's frameworks,
+    /// with `std::stoul`, which throws when the digits overflow an `unsigned long`: nothing catches it, and the host
+    /// aborts. hostfxr skips three characters ("net", or ten for "netcoreapp") without checking them, and reads a run
+    /// of digits to the end of the tfm as no version at all. The tfm it reads is the runtimeconfig.json's, or failing
+    /// that the runtimeconfig.dev.json's, since it reads both into one runtime config, the dev file first; though it
+    /// stops reading the dev file's options, before its tfm, at an `additionalProbingPaths` which is neither a string
+    /// nor an array. Each tfm is written as text with an optional `\x`-prefixed hex suffix, since it need not be UTF-8
+    /// off Windows, and "-" is none; `devExtra` is more of the dev file's options.
+    ///
+    /// `expected` is "agree" where this library must agree with the host; "abort" where the host aborts and this
+    /// library must refuse; "width" where whether the host aborts depends on whether it is 32- or 64-bit, which this
+    /// library does not know, so it must refuse; and "undefined" where hostfxr's behaviour is undefined, and this
+    /// library must refuse.
+    [<TestCase("net8.0", "-", "", true, "agree")>]
+    [<TestCase("net4294967295.0", "-", "", true, "agree")>]
+    [<TestCase("net4294967296.0", "-", "", true, "width")>]
+    [<TestCase("net18446744073709551615.0", "-", "", true, "width")>]
+    [<TestCase("net18446744073709551616.0", "-", "", true, "abort")>]
+    [<TestCase("net99999999999999999999999x", "-", "", true, "abort")>]
+    [<TestCase("netcoreapp18446744073709551616.0", "-", "", true, "abort")>]
+    [<TestCase("xyz18446744073709551616-", "-", "", true, "abort")>]
+    [<TestCase("net0000000000000000000000000000008.0", "-", "", true, "agree")>]
+    [<TestCase("net18446744073709551616", "-", "", true, "agree")>]
+    [<TestCase("ne", "-", "", true, "agree")>]
+    [<TestCase("net18446744073709551616\\xFF", "-", "", true, "abort")>]
+    [<TestCase("net8.0\\xFF", "-", "", true, "agree")>]
+    // A self-contained application resolves no frameworks, and never reads the major version.
+    [<TestCase("net18446744073709551616.0", "-", "", false, "agree")>]
+    [<TestCase("-", "net18446744073709551616.0", "", false, "agree")>]
+    // The dev file's tfm, which counts only where the runtimeconfig.json has none.
+    [<TestCase("-", "net18446744073709551616.0", "", true, "abort")>]
+    [<TestCase("net8.0", "net18446744073709551616.0", "", true, "agree")>]
+    [<TestCase("net8.0", "net11.0", "", true, "agree")>]
+    [<TestCase("-", "net8.0", "", true, "agree")>]
+    [<TestCase("-", "-", "", true, "agree")>]
+    // ... and which hostfxr never reaches after an `additionalProbingPaths` it cannot read.
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": null, ", true, "agree")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": 1, ", true, "agree")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": \"/x\", ", true, "abort")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": [\"/x\"], ", true, "abort")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"configProperties\": {\"a\": 1}, ", true, "abort")>]
+    // hostfxr copies the tfm out up to any NUL.
+    [<TestCase("net18446744073709551616\\u0000.0", "-", "", true, "agree")>]
+    [<TestCase("-", "net18446744073709551616\\u0000.0", "", true, "agree")>]
+    [<TestCase("net8.0", "net5.0\\u0000suffix", "", true, "agree")>]
+    [<TestCase("net18446744073709551616.0\\u0000", "-", "", true, "abort")>]
+    // hostfxr takes a string of each element, and an object of `configProperties`, without checking.
+    [<TestCase("-", "net18446744073709551616.0", "\"additionalProbingPaths\": [1], ", true, "undefined")>]
+    [<TestCase("-", "net18446744073709551616.0", "\"configProperties\": 1, ", true, "undefined")>]
+    let ``a tfm whose major version overflows hostfxr's stoul is refused``
+        (mainTfm : string, devTfm : string, devExtra : string, frameworkDependent : bool, expected : string)
+        =
+        if OperatingSystem.IsWindows () then
+            Assert.Ignore
+                "unsigned long is 32 bits on Windows, and a tfm is always UTF-8 there; these cases are for Unix"
+
+        let ascii (s : string) = Text.Encoding.ASCII.GetBytes s
+
+        let tfmMember (tfm : string) : byte[] =
+            let bytes =
+                match tfm.Split "\\x" with
+                | [| text ; hex |] -> Array.append (ascii text) (Convert.FromHexString hex)
+                | _ -> ascii tfm
+
+            if tfm = "-" then
+                [||]
+            else
+                Array.concat [ ascii "\"tfm\": \"" ; bytes ; ascii "\", " ]
+
+        let framework =
+            if frameworkDependent then
+                ", \"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"}"
+            else
+                ""
+
+        let config =
+            Array.concat
+                [
+                    ascii "{\"runtimeOptions\": {"
+                    tfmMember mainTfm
+                    ascii ("\"rollForward\": \"LatestMajor\"" + framework + "}}")
+                ]
+
+        let devConfig =
+            Array.concat
+                [
+                    ascii "{\"runtimeOptions\": {"
+                    tfmMember devTfm
+                    ascii devExtra
+                    ascii "\"unused\": 1}}"
+                ]
+
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        File.WriteAllBytes (Path.Combine (dir.Path, "app.runtimeconfig.json"), config)
+        File.WriteAllBytes (Path.Combine (dir.Path, "app.runtimeconfig.dev.json"), devConfig)
+        let ours = resolveOurs realMuxer appDll None None
+
+        let refused (about : string) =
+            match ours with
+            | Error (:? NotSupportedException as e) -> e.Message |> shouldContainText about
+            | other -> failwith $"expected a refusal, and we gave %A{other}"
+
+        // The real host is this process's, and as wide.
+        let hostAborts () =
+            runHost realMuxer appDll None None = HostOutcome.Failed (128 + 6)
+
+        match expected with
+        | "agree" -> assertAgrees (runHost realMuxer appDll None None) ours
+        | "abort" ->
+            hostAborts () |> shouldEqual true
+            refused "tfm"
+        | "width" ->
+            hostAborts () |> shouldEqual (IntPtr.Size = 4)
+            refused "32"
+        | "undefined" -> refused "undefined"
+        | other -> failwith $"unknown expectation %s{other}"
+
+    /// The major version hostfxr reads from a tfm, as `get_compat_major_version_from_tfm` reads it, with an
+    /// `unsigned long` of either width: 32 bits on Windows, 64 on 64-bit Unix. -1 is an unknown version, and -2 an
+    /// overflow.
+    [<TestCase("net8.0", 32, 8L)>]
+    [<TestCase("netcoreapp3.1", 32, 3L)>]
+    [<TestCase("NETCOREAPP3.1", 32, -1L)>]
+    [<TestCase("net00000000000000000000006.0", 32, 6L)>]
+    [<TestCase("net4294967295.0", 32, 4294967295L)>]
+    [<TestCase("net4294967296.0", 32, -2L)>]
+    [<TestCase("net4294967296.0", 64, 4294967296L)>]
+    [<TestCase("net18446744073709551616.0", 64, -2L)>]
+    [<TestCase("net8", 64, -1L)>]
+    [<TestCase("net.0", 64, -1L)>]
+    [<TestCase("net", 64, -1L)>]
+    [<TestCase("", 64, -1L)>]
+    [<TestCase("abc7-x", 64, 7L)>]
+    let ``hostfxr's major version of a tfm`` (tfm : string, bits : int, expected : int64) =
+        let units = tfm |> Seq.map int |> Array.ofSeq
+
+        let actual =
+            match DotnetRuntime.CompatMajorVersion (ReadOnlySpan units, bits) with
+            | :? DotnetRuntime.TfmMajorVersion.Known as k -> int64 k.Value
+            | :? DotnetRuntime.TfmMajorVersion.Unknown -> -1L
+            | :? DotnetRuntime.TfmMajorVersion.Overflows -> -2L
+            | other -> failwith $"unrecognised %O{other}"
+
+        actual |> shouldEqual expected
+
+    /// hostfxr 10 can read past the end of a runtimeconfig whose length is a whole number of pages. The host's page
+    /// size need not be this process's (an x64 host under Rosetta has 4 KiB pages where arm64 macOS has 16 KiB), so a
+    /// file a whole number of 4 KiB long which the parse runs off the end of gets no answer, whatever this process's
+    /// page size.
+    [<Test>]
+    let ``an unfinished runtimeconfig a whole number of 4 KiB long is refused whatever the page size`` () =
+        let start =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}, "pad": " """
+
+        let config = start + String.replicate (4096 - start.Length) "x"
+        config.Length |> shouldEqual 4096
+
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), config)
+
+        match resolveOurs realMuxer appDll None None with
+        | Error (:? NotSupportedException as e) -> e.Message |> shouldContainText "hostfxr 10"
+        | other -> failwith $"expected a refusal, got %A{other}"
+
     /// Settings which hostfxr honours and which this library does not model are refused rather than ignored,
     /// because ignoring them would give an answer which is not hostfxr's.
     [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "applyPatches": false, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""")>]
@@ -1335,15 +1503,17 @@ module TestResolveFrameworks =
         |> outcomeOf
         |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
 
-    /// rapidjson's exponent limits are not modelled, so a number with an exponent near them is refused.
+    /// rapidjson refuses a positive exponent past 308 (less any fraction digits) as it reads it, before it looks at
+    /// the significand, so even zero is too big for a double when spelled `0e309`.
     [<Test>]
-    let ``a number with a large exponent is refused`` () =
+    let ``a number with a large exponent is invalid even when it is zero`` () =
         let config =
-            """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "unused": 0e309, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+            """{"runtimeOptions": {"tfm": "net8.0", "unused": 0e309, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
 
-        match refusal config None with
-        | :? NotSupportedException -> ()
-        | e -> failwith $"expected NotSupportedException, got %O{e}"
+        agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
 
     /// hostfxr takes the name after the last `/` or `\`, on every platform, to name the runtimeconfig.
     [<Test>]
@@ -1457,15 +1627,17 @@ module TestResolveFrameworks =
         |> outcomeOf
         |> shouldEqual (Choice2Of2 typeof<InvalidDataException>)
 
-    /// rapidjson ends a `//` comment only at a line feed, so a lone carriage return inside one is read differently.
+    /// rapidjson ends a `//` comment only at a line feed, so a lone carriage return does not end one: here the
+    /// `framework` property is inside the comment, and the application is self-contained.
     [<Test>]
-    let ``a lone carriage return is refused`` () =
+    let ``a lone carriage return does not end a comment`` () =
         let config =
-            "{\"runtimeOptions\": {\"tfm\": \"net8.0\", \"rollForward\": \"LatestMajor\", // c\r\"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"}\n}}"
+            "{\"runtimeOptions\": {\"tfm\": \"net8.0\" // c\r, \"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"}\n}}"
 
-        match refusal config None with
-        | :? NotSupportedException -> ()
-        | e -> failwith $"expected NotSupportedException, got %O{e}"
+        agreesForRawConfig twoMajors (Text.Encoding.UTF8.GetBytes config) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [])
 
     /// hostfxr reads a framework name as part of a path, so a name which is a path finds whatever it leads to.
     [<Test>]
@@ -1477,20 +1649,34 @@ module TestResolveFrameworks =
         | :? NotSupportedException -> ()
         | e -> failwith $"expected NotSupportedException, got %O{e}"
 
-    /// A runtimeconfig which is not UTF-8 is refused rather than crashing the reader: hostfxr's handling of it depends
-    /// on the platform.
+    /// hostfxr off Windows copies a string's bytes without checking that they are UTF-8, so a string which is not
+    /// UTF-8, in a property nobody reads, does not matter. (On Windows it converts strings to UTF-16 as it parses, and
+    /// such a file is invalid; these tests do not run there.)
     [<Test>]
-    let ``a runtimeconfig which is not UTF-8 is refused`` () =
+    let ``a string which is not UTF-8 is read off Windows`` () =
+        let before =
+            Text.Encoding.UTF8.GetBytes """{"runtimeOptions": {"tfm": "net8.0", "unused": "x"""
+
+        let after =
+            Text.Encoding.UTF8.GetBytes """", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        agreesForRawConfig twoMajors (Array.concat [ before ; [| 0xFFuy |] ; after ]) None
+        |> snd
+        |> outcomeOf
+        |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 8.0.1" ])
+
+    /// A framework name which is not UTF-8 is part of a path hostfxr looks up byte for byte, which is not modelled.
+    [<Test>]
+    let ``a framework name which is not UTF-8 is refused`` () =
         use dir = new TempDir ()
         let appDll = Path.Combine (dir.Path, "app.dll")
         File.WriteAllText (appDll, "not an assembly")
 
         let before =
-            Text.Encoding.UTF8.GetBytes """{"runtimeOptions": {"tfm": "net8.0", "unused": "x"""
-
-        let after =
             Text.Encoding.UTF8.GetBytes
-                """", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+                """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App"""
+
+        let after = Text.Encoding.UTF8.GetBytes """", "version": "8.0.0"}}}"""
 
         File.WriteAllBytes (
             Path.Combine (dir.Path, "app.runtimeconfig.json"),
@@ -1561,11 +1747,10 @@ module TestResolveFrameworks =
         outcomeOf ours
         |> shouldEqual (Choice1Of2 [ "Microsoft.AspNetCore.App 9.0.1" ; "Microsoft.NETCore.App 9.0.1" ])
 
-    /// rapidjson continues a `//` comment past U+2028 and U+2029 to the line feed, where System.Text.Json fails on
-    /// them. hostfxr accepts such a file, so it must be refused, not reported invalid.
+    /// rapidjson continues a `//` comment past U+2028 and U+2029 to the line feed.
     [<TestCase("\u2028")>]
     [<TestCase("\u2029")>]
-    let ``a line or paragraph separator in a comment is refused`` (separator : string) =
+    let ``a line or paragraph separator does not end a comment`` (separator : string) =
         use root = new FakeRoot ()
 
         let config =
@@ -1575,9 +1760,10 @@ module TestResolveFrameworks =
 
         root.PopulateRaw (realisticPair [ "9.0.1" ]) (Text.Encoding.UTF8.GetBytes config)
 
-        match runHost root.Muxer root.AppDll None None, resolveOurs root.Muxer root.AppDll None None with
-        | HostOutcome.Resolved (_ :: _), Error (:? NotSupportedException) -> ()
-        | host, ours -> failwith $"expected hostfxr to resolve and us to refuse, got %A{host} and %A{ours}"
+        let host = runHost root.Muxer root.AppDll None None
+        let ours = resolveOurs root.Muxer root.AppDll None None
+        assertAgrees host ours
+        outcomeOf ours |> shouldEqual (Choice1Of2 [ "Microsoft.NETCore.App 9.0.1" ])
 
     /// hostfxr stops reading after the first value, so bytes after it, however malformed, do not matter.
     [<TestCase(0xFF)>]

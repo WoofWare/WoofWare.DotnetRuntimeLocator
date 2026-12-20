@@ -17,6 +17,13 @@
       dotnet-sdk = pkgs.dotnetCorePackages.sdk_11_0;
       dotnet-runtime = pkgs.dotnetCorePackages.runtime_11_0;
       version = "0.1";
+      # Installations of the .NET host whose JSON readers the tests compare with, alongside the one in dotnet-sdk:
+      # each major version of hostfxr reads runtimeconfig files a little differently.
+      testHosts = pkgs.lib.concatMapStringsSep ":" (runtime: "${runtime}/share/dotnet") [
+        pkgs.dotnetCorePackages.runtime_8_0
+        pkgs.dotnetCorePackages.runtime_9_0
+        pkgs.dotnetCorePackages.runtime_10_0
+      ];
       dotnetTool = dllOverride: toolName: toolVersion: hash:
         pkgs.stdenvNoCC.mkDerivation rec {
           name = toolName;
@@ -55,11 +62,13 @@
           disabledTests = ["WoofWare.DotnetRuntimeLocator.Test.TestSurface.EnsureVersionIsMonotonic"];
           nugetDeps = ./nix/deps.json; # `nix build .#default.fetch-deps && ./result nix/deps.json`
           doCheck = true;
+          WOOFWARE_TEST_DOTNET_HOSTS = testHosts;
         };
       };
       devShell = pkgs.mkShell {
         buildInputs = [dotnet-sdk];
         DOTNET_ROOT = "${dotnet-sdk}/share/dotnet";
+        WOOFWARE_TEST_DOTNET_HOSTS = testHosts;
         packages = [
           pkgs.alejandra
           pkgs.lychee

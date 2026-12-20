@@ -26,6 +26,7 @@
     <Compile Include="DotnetRuntime.cs" />
     <Compile Include="FrameworkResolution.cs" />
     <Compile Include="FxVersion.cs" />
+    <Compile Include="HostJson.cs" />
     <Compile Include="InteropStructs.cs"/>
     <Compile Include="ResolvedFramework.cs"/>
     <Compile Include="Boilerplate.cs"/>
@@ -33,6 +34,10 @@
     <EmbeddedResource Include="SurfaceBaseline.txt"/>
     <EmbeddedResource Include="version.json"/>
     <None Include="..\logos\light.png">
+      <Pack>True</Pack>
+      <PackagePath>\</PackagePath>
+    </None>
+    <None Include="..\THIRD-PARTY-NOTICES.md">
       <Pack>True</Pack>
       <PackagePath>\</PackagePath>
     </None>
