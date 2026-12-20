@@ -12,6 +12,7 @@
     <Compile Include="TestFxVersion.fs" />
     <Compile Include="TestDotnetRuntime.fs" />
     <Compile Include="TestSelectRuntime.fs" />
+    <Compile Include="HostTestSupport.fs" />
     <Compile Include="TestHostJson.fs" />
     <Compile Include="TestResolveFrameworks.fs" />
     <Compile Include="TestRuntimeConfigParse.fs"/>
