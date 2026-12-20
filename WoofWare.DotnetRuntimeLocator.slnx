@@ -1,6 +1,7 @@
 <Solution>
   <Project Path="Example/Example.fsproj" />
   <Project Path="HostEscapeSweep/HostEscapeSweep.csproj" />
+  <Project Path="HostPropertyProbe/HostPropertyProbe.csproj" />
   <Project Path="WoofWare.DotnetRuntimeLocator/Test/Test.fsproj" />
   <Project Path="WoofWare.DotnetRuntimeLocator/WoofWare.DotnetRuntimeLocator.csproj" />
 </Solution>

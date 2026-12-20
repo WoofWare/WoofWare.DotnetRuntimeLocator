@@ -1,0 +1,381 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.Unicode;
+
+namespace WoofWare.DotnetRuntimeLocator;
+
+/// <summary>
+///     What the .NET host puts in the runtime's property bag from a runtimeconfig.json file's "configProperties", or
+///     why this library cannot say. This is
+///     <c>type ConfigPropertiesResult = | Properties of IReadOnlyDictionary&lt;string, string&gt; | HostWouldReject of string | NotReproducible of string</c>.
+/// </summary>
+public sealed class ConfigPropertiesResult
+{
+    private readonly int _discriminator;
+    private readonly IReadOnlyDictionary<string, string>? _properties;
+    private readonly string? _reason;
+
+    private ConfigPropertiesResult(int discriminator, IReadOnlyDictionary<string, string>? properties, string? reason)
+    {
+        _discriminator = discriminator;
+        _properties = properties;
+        _reason = reason;
+    }
+
+    internal static ConfigPropertiesResult Properties(IReadOnlyDictionary<string, string> properties)
+    {
+        return new ConfigPropertiesResult(1, properties, null);
+    }
+
+    internal static ConfigPropertiesResult HostWouldReject(string reason)
+    {
+        return new ConfigPropertiesResult(2, null, reason);
+    }
+
+    internal static ConfigPropertiesResult NotReproducible(string reason)
+    {
+        return new ConfigPropertiesResult(3, null, reason);
+    }
+
+    /// <summary>
+    ///     Exhaustive match on this discriminated union.
+    /// </summary>
+    /// <param name="withProperties">
+    ///     If the host would read the file, call this with the properties it puts in the runtime's property bag from
+    ///     it: what managed code reads back through <c>AppContext.GetData</c>, keyed ordinally as the runtime keys
+    ///     them.
+    /// </param>
+    /// <param name="withHostWouldReject">
+    ///     If the host would refuse to launch the application because of this file, call this with why.
+    /// </param>
+    /// <param name="withNotReproducible">
+    ///     If what the host makes of this file is something this library does not reproduce exactly, call this with
+    ///     why.
+    /// </param>
+    /// <returns>The result of the continuation which was called.</returns>
+    public TRet Visit<TRet>(Func<IReadOnlyDictionary<string, string>, TRet> withProperties,
+        Func<string, TRet> withHostWouldReject, Func<string, TRet> withNotReproducible)
+    {
+        return _discriminator switch
+        {
+            1 => withProperties.Invoke(_properties!),
+            2 => withHostWouldReject.Invoke(_reason!),
+            3 => withNotReproducible.Invoke(_reason!),
+            _ => throw new InvalidOperationException($"unrecognised union discriminator {_discriminator}")
+        };
+    }
+
+    /// <inheritdoc />
+    public override string ToString()
+    {
+        return Visit(
+            properties => $"Properties ({properties.Count})",
+            reason => $"HostWouldReject: {reason}",
+            reason => $"NotReproducible: {reason}");
+    }
+}
+
+public static partial class ConfigProperties
+{
+    /// <summary>
+    ///     Read the "configProperties" of a runtimeconfig.json file as the .NET host on this platform reads them: the
+    ///     properties it hands the runtime, which managed code reads back through <c>AppContext.GetData</c>.
+    /// </summary>
+    /// <param name="runtimeConfig">The whole contents of the file. This is not modified or kept.</param>
+    /// <remarks>
+    ///     <para>
+    ///         The file is read as hostfxr reads it (see <see cref="HostJson" />): as UTF-8 after an optional byte-order
+    ///         mark, with comments allowed and anything after the first value ignored. Which hostfxr reads it depends
+    ///         on what is installed when the application is launched, so this reproduces hostfxr 7 to 11, and answers
+    ///         only where they agree.
+    ///     </para>
+    ///     <para>
+    ///         Every value in the property bag is a string. A string property is its value, cut short at a NUL, since
+    ///         the host hands the runtime C strings; anything else is written back out as compact JSON, escaping only
+    ///         <c>"</c>, <c>\</c> and the C0 controls. A name is cut short at a NUL too, so two names which differ only
+    ///         after one are one property. Where several properties share a name, hostfxr 11 keeps the first and
+    ///         hostfxr 7 to 10 keep the last, so this answers only where the two give the same string.
+    ///     </para>
+    ///     <para>
+    ///         The host reads the file as a runtimeconfig.json, not as a runtimeconfig.dev.json, so a file with no
+    ///         "runtimeOptions" is one it refuses. Nothing else in "runtimeOptions" is checked: a file which the host
+    ///         refuses for some other part of it, such as an unknown "rollForward", is not reported as refused here.
+    ///         Nor is a property whose name the host sets itself, such as <c>TRUSTED_PLATFORM_ASSEMBLIES</c>, though
+    ///         the host refuses to launch an application whose runtimeconfig.json sets one.
+    ///     </para>
+    ///     <para>
+    ///         This is not the whole property bag: the host adds its own properties, and those of a
+    ///         runtimeconfig.dev.json beside the file and of the frameworks the application runs on.
+    ///     </para>
+    ///     <para>
+    ///         What is not reproduced: a number the host holds as a double (one with a fraction or an exponent, or an
+    ///         integer outside [<see cref="long.MinValue" />, <see cref="ulong.MaxValue" />]), which it writes out
+    ///         with a formatting not modelled here; a property or name which is not UTF-8, which on Windows the host
+    ///         refuses as it parses, and elsewhere the runtime decodes in a way not modelled here; a "configProperties"
+    ///         which is not an object, on which the host's behaviour is undefined; and a file which the generations of
+    ///         hostfxr read differently, or which nests deeper than <see cref="HostJson.MaxDepth" />.
+    ///     </para>
+    /// </remarks>
+    public static ConfigPropertiesResult Parse(byte[] runtimeConfig)
+    {
+        // The host's page size need not be this process's (an x64 host under Rosetta has 4 KiB pages where the arm64
+        // one has 16 KiB), so read as if pages were the smallest any platform has: see FrameworkResolution.
+        return Parse(runtimeConfig, HostJson.CurrentPlatform, HostJson.SmallestPageSize);
+    }
+
+    /// <summary>
+    ///     <see cref="Parse(byte[])" />, as the host reads the file on <paramref name="platform" />, with pages of
+    ///     <paramref name="pageSize" /> bytes.
+    /// </summary>
+    internal static ConfigPropertiesResult Parse(byte[] runtimeConfig, HostPlatform platform, int pageSize)
+    {
+        return HostJson.Parse(runtimeConfig, platform, pageSize) switch
+        {
+            HostJsonParse.Parsed parsed => FromDocument(parsed.Root),
+            HostJsonParse.Rejected rejected => ConfigPropertiesResult.HostWouldReject(
+                $"The host cannot read this runtimeconfig.json: {rejected.Reason}"),
+            HostJsonParse.Unknowable unknowable => ConfigPropertiesResult.NotReproducible(unknowable.Reason),
+            var other => throw new InvalidOperationException($"unrecognised parse outcome {other}")
+        };
+    }
+
+    /// <summary>
+    ///     hostfxr's <c>runtime_config_t::ensure_parsed</c> and the start of <c>parse_opts</c>, which fill
+    ///     <c>m_properties</c>.
+    /// </summary>
+    private static ConfigPropertiesResult FromDocument(HostJsonValue.Object root)
+    {
+        var empty = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(StringComparer.Ordinal));
+
+        HostJsonValue.Object options;
+        switch (root.FirstMember("runtimeOptions"))
+        {
+            case null:
+                return ConfigPropertiesResult.HostWouldReject(
+                    "This runtimeconfig.json has no `runtimeOptions`, so the host counts it as invalid.");
+            case HostJsonValue.Null:
+                // parse_opts succeeds at once on a null.
+                return ConfigPropertiesResult.Properties(empty);
+            case HostJsonValue.Object o:
+                options = o;
+                break;
+            case var other:
+                return ConfigPropertiesResult.HostWouldReject(
+                    $"This runtimeconfig.json has a `runtimeOptions` which is a {other.Kind}, where the host requires an object or null.");
+        }
+
+        switch (options.FirstMember("configProperties"))
+        {
+            case null:
+                return ConfigPropertiesResult.Properties(empty);
+            case HostJsonValue.Object configProperties:
+                return FromConfigProperties(configProperties);
+            case var other:
+                return ConfigPropertiesResult.NotReproducible(
+                    $"This runtimeconfig.json has a `configProperties` which is a {other.Kind}. The host reads it as an object without checking, which on anything else is undefined behaviour.");
+        }
+    }
+
+    private static ConfigPropertiesResult FromConfigProperties(HostJsonValue.Object configProperties)
+    {
+        // The host keys its properties by name up to a NUL. hostfxr 7 to 10 assign each member in turn, so the last of
+        // a name stands; hostfxr 11 skips a name it has already seen, so the first does. Nothing between matters.
+        var names = new List<HostString>();
+        var occurrences = new Dictionary<HostString, (HostJsonValue First, HostJsonValue Last, int Count)>();
+        foreach (var member in configProperties.Members)
+        {
+            var name = member.Key.TruncatedAtNul();
+            if (occurrences.TryGetValue(name, out var seen))
+            {
+                occurrences[name] = (seen.First, member.Value, seen.Count + 1);
+            }
+            else
+            {
+                names.Add(name);
+                occurrences[name] = (member.Value, member.Value, 1);
+            }
+        }
+
+        var properties = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var name in names)
+        {
+            if (name.Text is not { } text)
+                return ConfigPropertiesResult.NotReproducible(
+                    $"The configProperties name {name} is not UTF-8. {NotUtf8}");
+
+            var (first, last, count) = occurrences[name];
+
+            var (value, failure) = BagValue(first, text);
+            if (failure is not null) return ConfigPropertiesResult.NotReproducible(failure);
+
+            if (count > 1)
+            {
+                var (lastValue, lastFailure) = BagValue(last, text);
+                if (lastFailure is not null) return ConfigPropertiesResult.NotReproducible(lastFailure);
+
+                if (!string.Equals(value, lastValue, StringComparison.Ordinal))
+                    return ConfigPropertiesResult.NotReproducible(
+                        $"This runtimeconfig.json sets the property '{text}' {count} times, to different values. hostfxr 11 keeps the first, which is '{value}', and hostfxr 7 to 10 keep the last, which is '{lastValue}', so the value depends on which hostfxr is installed.");
+            }
+
+            properties[text] = value!;
+        }
+
+        return ConfigPropertiesResult.Properties(new ReadOnlyDictionary<string, string>(properties));
+    }
+
+    private const string NotUtf8 =
+        "On Windows the host refuses such a file; elsewhere it hands the bytes to the runtime, which decodes them in a way this library does not model.";
+
+    /// <summary>
+    ///     The string the host puts in the property bag for <paramref name="value" />, the value of the property
+    ///     <paramref name="name" />, or why it is not reproduced.
+    /// </summary>
+    private static (string? Value, string? Failure) BagValue(HostJsonValue value, string name)
+    {
+        byte[] bytes;
+        if (value is HostJsonValue.String { Value: var s })
+        {
+            // The host copies the string out as a C string, which ends at a NUL, before the runtime decodes it.
+            bytes = s.TruncatedAtNul().Bytes.ToArray();
+        }
+        else
+        {
+            var (written, real) = WriteHostValue(value);
+            if (written is null)
+                return (null,
+                    $"The configProperties value of '{name}' holds the number {real}, which the host holds as a double. It writes a double out with rapidjson's dtoa, which this library does not model: for example, it writes 1.50 as \"1.5\" and 1e3 as \"1000.0\".");
+            bytes = written;
+        }
+
+        if (!Utf8.IsValid(bytes))
+            return (null, $"The configProperties value of '{name}' is not UTF-8. {NotUtf8}");
+
+        return (Encoding.UTF8.GetString(bytes), null);
+    }
+
+    /// <summary>
+    ///     <paramref name="value" /> written out as the host's rapidjson <c>Writer</c> writes it, as UTF-8; or, if it
+    ///     holds a double, null and that double's token.
+    /// </summary>
+    /// <remarks>
+    ///     The host writes as the runtime takes strings on its platform: UTF-8 on Unix, and UTF-16 on Windows, where
+    ///     the escaping is the same, code unit for code unit, because nothing it escapes is above U+007F. This walks
+    ///     the value without recursion, so any depth the reader accepts can be written.
+    /// </remarks>
+    private static (byte[]? Written, string? Real) WriteHostValue(HostJsonValue value)
+    {
+        var output = new MemoryStream();
+        var open = new Stack<(HostJsonValue Container, int Next)>();
+        HostJsonValue? pending = value;
+
+        while (true)
+        {
+            switch (pending)
+            {
+                case null:
+                    break;
+                case HostJsonValue.Array:
+                    output.WriteByte((byte)'[');
+                    open.Push((pending, 0));
+                    break;
+                case HostJsonValue.Object:
+                    output.WriteByte((byte)'{');
+                    open.Push((pending, 0));
+                    break;
+                case HostJsonValue.Real real:
+                    return (null, real.Token);
+                case HostJsonValue.String { Value: var s }:
+                    WriteHostString(s, output);
+                    break;
+                case HostJsonValue.Integer { Value: var i }:
+                    output.Write(Encoding.ASCII.GetBytes(i.ToString(CultureInfo.InvariantCulture)));
+                    break;
+                case HostJsonValue.Boolean { Value: var b }:
+                    output.Write(Encoding.ASCII.GetBytes(b ? "true" : "false"));
+                    break;
+                case HostJsonValue.Null:
+                    output.Write("null"u8);
+                    break;
+                default:
+                    throw new InvalidOperationException($"unrecognised JSON value {pending}");
+            }
+
+            pending = null;
+            if (open.Count == 0) return (output.ToArray(), null);
+
+            var (container, next) = open.Pop();
+            switch (container)
+            {
+                case HostJsonValue.Array array when next == array.Items.Count:
+                    output.WriteByte((byte)']');
+                    break;
+                case HostJsonValue.Array array:
+                    if (next > 0) output.WriteByte((byte)',');
+                    open.Push((container, next + 1));
+                    pending = array.Items[next];
+                    break;
+                case HostJsonValue.Object obj when next == obj.Members.Count:
+                    output.WriteByte((byte)'}');
+                    break;
+                case HostJsonValue.Object obj:
+                    if (next > 0) output.WriteByte((byte)',');
+                    open.Push((container, next + 1));
+                    WriteHostString(obj.Members[next].Key, output);
+                    output.WriteByte((byte)':');
+                    pending = obj.Members[next].Value;
+                    break;
+                default:
+                    throw new InvalidOperationException($"unrecognised JSON container {container}");
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <paramref name="value" /> as a quoted JSON string, escaped as rapidjson's <c>Writer</c> escapes it: <c>"</c>,
+    ///     <c>\</c> and the C0 controls, by their short escapes where JSON has one and otherwise as <c>\u00XX</c> with
+    ///     uppercase hex digits, and every other byte as itself. <c>Test/host-escape-sweep.json</c> holds the real
+    ///     host's escaping of 291 code points.
+    /// </summary>
+    private static void WriteHostString(HostString value, MemoryStream output)
+    {
+        output.WriteByte((byte)'"');
+        foreach (var b in value.Bytes)
+            switch (b)
+            {
+                case (byte)'"':
+                    output.Write("\\\""u8);
+                    break;
+                case (byte)'\\':
+                    output.Write("\\\\"u8);
+                    break;
+                case (byte)'\b':
+                    output.Write("\\b"u8);
+                    break;
+                case (byte)'\f':
+                    output.Write("\\f"u8);
+                    break;
+                case (byte)'\n':
+                    output.Write("\\n"u8);
+                    break;
+                case (byte)'\r':
+                    output.Write("\\r"u8);
+                    break;
+                case (byte)'\t':
+                    output.Write("\\t"u8);
+                    break;
+                case < 0x20:
+                    output.Write(Encoding.ASCII.GetBytes("\\u" + b.ToString("X4", CultureInfo.InvariantCulture)));
+                    break;
+                default:
+                    output.WriteByte(b);
+                    break;
+            }
+
+        output.WriteByte((byte)'"');
+    }
+}

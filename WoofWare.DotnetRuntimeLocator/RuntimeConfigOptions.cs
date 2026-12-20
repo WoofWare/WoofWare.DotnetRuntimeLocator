@@ -71,7 +71,7 @@ public enum RollForward
 ///     the .NET host hands to the runtime at process startup, and which managed code reads back through
 ///     <c>System.AppContext</c>.
 /// </summary>
-public static class ConfigProperties
+public static partial class ConfigProperties
 {
     /// <summary>
     ///     Render one "configProperties" value the way the .NET host renders it before handing it to the
