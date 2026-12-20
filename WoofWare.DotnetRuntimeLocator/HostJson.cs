@@ -64,7 +64,10 @@ internal sealed class HostString : IEquatable<HostString>
     /// </summary>
     public bool Is(string name)
     {
-        return Text is not null && string.Equals(Text, name, StringComparison.Ordinal);
+        // A string is the same as this exactly when its UTF-8 is these bytes, if it has UTF-8 (no lone surrogate).
+        Debug.Assert(Utf8.IsValid(Encoding.UTF8.GetBytes(name)) && Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(name)) == name,
+            "a member name looked up is well-formed UTF-16");
+        return Encoding.UTF8.GetByteCount(name) == _bytes.Length && Encoding.UTF8.GetBytes(name).AsSpan().SequenceEqual(_bytes);
     }
 
     /// <summary>
@@ -346,11 +349,14 @@ internal static class HostJson
         var (newest, divergent) = ParseTracked(file, platform, HostJsonReader.Net11, pageSize);
         if (!divergent) return newest;
 
-        // Otherwise read the file with each generation in turn, keeping only the first parsed document's canonical
-        // encoding to compare the others with, so that at most one tree is alive at a time.
+        // Otherwise read the file with each generation in turn. The first parsed document is kept until a second
+        // arrives, and then only as its canonical encoding; once some generation rejects the file and another parses
+        // it, they disagree whatever the documents, and none need be kept.
+        HostJsonValue? firstTree = null;
         byte[]? reference = null;
-        var allRejected = true;
-        var allParsedAlike = true;
+        var sawParse = false;
+        var sawRejection = false;
+        var sawDifferentParse = false;
         var verdicts = new List<(HostJsonReader Reader, string Verdict)>();
 
         foreach (var reader in Readers)
@@ -360,35 +366,39 @@ internal static class HostJson
             {
                 case HostJsonParse.Unknowable:
                     return outcome;
+                case HostJsonParse.Rejected rejected:
+                    sawRejection = true;
+                    firstTree = null;
+                    reference = null;
+                    verdicts.Add((reader, $"reject it ({rejected.Reason})"));
+                    break;
+                case HostJsonParse.Parsed parsed when sawRejection:
+                    sawParse = true;
+                    verdicts.Add((reader, "parse it"));
+                    break;
+                case HostJsonParse.Parsed parsed when !sawParse:
+                    sawParse = true;
+                    firstTree = parsed.Root;
+                    verdicts.Add((reader, "parse it"));
+                    break;
                 case HostJsonParse.Parsed parsed:
-                    allRejected = false;
-                    var canonical = Canonical(parsed.Root);
                     if (reference is null)
                     {
-                        reference = canonical;
-                        verdicts.Add((reader, "parse it"));
-                    }
-                    else if (canonical.AsSpan().SequenceEqual(reference))
-                    {
-                        verdicts.Add((reader, "parse it"));
-                    }
-                    else
-                    {
-                        allParsedAlike = false;
-                        verdicts.Add((reader, "parse it to a different value"));
+                        reference = Canonical(firstTree!);
+                        firstTree = null;
                     }
 
-                    break;
-                case HostJsonParse.Rejected rejected:
-                    allParsedAlike = false;
-                    verdicts.Add((reader, $"reject it ({rejected.Reason})"));
+                    var same = Canonical(parsed.Root).AsSpan().SequenceEqual(reference);
+                    sawDifferentParse |= !same;
+                    verdicts.Add((reader, same ? "parse it" : "parse it to a different value"));
                     break;
                 default:
                     throw new InvalidOperationException($"unrecognised parse outcome {outcome}");
             }
         }
 
-        if (allRejected || allParsedAlike) return newest;
+        var agree = sawParse ? !sawRejection && !sawDifferentParse : sawRejection;
+        if (agree) return newest;
 
         var described = verdicts
             .GroupBy(v => v.Verdict)

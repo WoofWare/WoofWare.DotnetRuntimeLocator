@@ -905,49 +905,75 @@ module TestResolveFrameworks =
     let private netCoreReference : string =
         """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
 
-    /// hostfxr reads the major version out of the tfm on every platform, with `std::stoul`, which throws when the
-    /// digits overflow an `unsigned long`: nothing catches it, and the host aborts. hostfxr skips three characters
-    /// ("net", or ten for "netcoreapp") without checking them, and reads a run of digits to the end of the tfm as no
-    /// version at all. The tfm is given as hex, since it need not be UTF-8 off Windows. Where the host aborts, this
-    /// library must refuse; elsewhere it must agree with the host.
-    [<TestCase("net8.0", false)>]
-    [<TestCase("net18446744073709551615.0", false)>]
-    [<TestCase("net18446744073709551616.0", true)>]
-    [<TestCase("net99999999999999999999999x", true)>]
-    [<TestCase("netcoreapp18446744073709551616.0", true)>]
-    [<TestCase("xyz18446744073709551616-", true)>]
-    [<TestCase("net0000000000000000000000000000008.0", false)>]
-    [<TestCase("net18446744073709551616", false)>]
-    [<TestCase("ne", false)>]
-    [<TestCase("net18446744073709551616\\xFF", true)>]
-    [<TestCase("net8.0\\xFF", false)>]
-    let ``a tfm whose major version overflows hostfxr's stoul is refused`` (tfm : string, aborts : bool) =
+    /// hostfxr reads the major version out of the application's tfm, when it resolves the application's frameworks,
+    /// with `std::stoul`, which throws when the digits overflow an `unsigned long`: nothing catches it, and the host
+    /// aborts. hostfxr skips three characters ("net", or ten for "netcoreapp") without checking them, and reads a run
+    /// of digits to the end of the tfm as no version at all. The tfm it reads is the runtimeconfig.json's, or failing
+    /// that the runtimeconfig.dev.json's, since it reads both into one runtime config, the dev file first. Each tfm is
+    /// written as text with an optional `\x`-prefixed hex suffix, since it need not be UTF-8 off Windows, and "-" is
+    /// none. Where the host aborts, this library must refuse; elsewhere it must agree with the host.
+    [<TestCase("net8.0", "-", true, false)>]
+    [<TestCase("net18446744073709551615.0", "-", true, false)>]
+    [<TestCase("net18446744073709551616.0", "-", true, true)>]
+    [<TestCase("net99999999999999999999999x", "-", true, true)>]
+    [<TestCase("netcoreapp18446744073709551616.0", "-", true, true)>]
+    [<TestCase("xyz18446744073709551616-", "-", true, true)>]
+    [<TestCase("net0000000000000000000000000000008.0", "-", true, false)>]
+    [<TestCase("net18446744073709551616", "-", true, false)>]
+    [<TestCase("ne", "-", true, false)>]
+    [<TestCase("net18446744073709551616\\xFF", "-", true, true)>]
+    [<TestCase("net8.0\\xFF", "-", true, false)>]
+    // A self-contained application resolves no frameworks, and never reads the major version.
+    [<TestCase("net18446744073709551616.0", "-", false, false)>]
+    [<TestCase("-", "net18446744073709551616.0", false, false)>]
+    // The dev file's tfm, which counts only where the runtimeconfig.json has none.
+    [<TestCase("-", "net18446744073709551616.0", true, true)>]
+    [<TestCase("net8.0", "net18446744073709551616.0", true, false)>]
+    [<TestCase("net8.0", "net11.0", true, false)>]
+    [<TestCase("-", "net8.0", true, false)>]
+    [<TestCase("-", "-", true, false)>]
+    let ``a tfm whose major version overflows hostfxr's stoul is refused``
+        (mainTfm : string, devTfm : string, frameworkDependent : bool, aborts : bool)
+        =
         if OperatingSystem.IsWindows () then
             Assert.Ignore
                 "unsigned long is 32 bits on Windows, and a tfm is always UTF-8 there; these cases are for Unix"
 
-        let tfmBytes =
-            match tfm.Split "\\x" with
-            | [| text ; hex |] -> Array.append (Text.Encoding.ASCII.GetBytes text) (Convert.FromHexString hex)
-            | _ -> Text.Encoding.ASCII.GetBytes tfm
+        let ascii (s : string) = Text.Encoding.ASCII.GetBytes s
 
-        let before = "{\"runtimeOptions\": {\"tfm\": \""
+        let tfmMember (tfm : string) : byte[] =
+            let bytes =
+                match tfm.Split "\\x" with
+                | [| text ; hex |] -> Array.append (ascii text) (Convert.FromHexString hex)
+                | _ -> ascii tfm
 
-        let after =
-            "\", \"rollForward\": \"LatestMajor\", \"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"}}}"
+            if tfm = "-" then
+                [||]
+            else
+                Array.concat [ ascii "\"tfm\": \"" ; bytes ; ascii "\", " ]
+
+        let framework =
+            if frameworkDependent then
+                ", \"framework\": {\"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"}"
+            else
+                ""
 
         let config =
             Array.concat
                 [
-                    Text.Encoding.ASCII.GetBytes before
-                    tfmBytes
-                    Text.Encoding.ASCII.GetBytes after
+                    ascii "{\"runtimeOptions\": {"
+                    tfmMember mainTfm
+                    ascii ("\"rollForward\": \"LatestMajor\"" + framework + "}}")
                 ]
+
+        let devConfig =
+            Array.concat [ ascii "{\"runtimeOptions\": {" ; tfmMember devTfm ; ascii "\"unused\": 1}}" ]
 
         use dir = new TempDir ()
         let appDll = Path.Combine (dir.Path, "app.dll")
         File.WriteAllText (appDll, "not an assembly")
         File.WriteAllBytes (Path.Combine (dir.Path, "app.runtimeconfig.json"), config)
+        File.WriteAllBytes (Path.Combine (dir.Path, "app.runtimeconfig.dev.json"), devConfig)
         let host = runHost realMuxer appDll None None
         let ours = resolveOurs realMuxer appDll None None
 

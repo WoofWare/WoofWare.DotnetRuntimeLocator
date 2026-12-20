@@ -26,10 +26,7 @@ public static partial class DotnetRuntime
     /// </summary>
     private static readonly string[] DevResolutionProperties =
     [
-        "rollForward", "applyPatches", "rollForwardOnNoCandidateFx", "framework", "frameworks", "includedFrameworks",
-        // hostfxr reads a major version from the tfm on every platform, and can abort doing so; on Windows the tfm
-        // also decides multi-level lookup.
-        "tfm"
+        "rollForward", "applyPatches", "rollForwardOnNoCandidateFx", "framework", "frameworks", "includedFrameworks"
     ];
 
     /// <summary>
@@ -151,7 +148,15 @@ public static partial class DotnetRuntime
         // `framework` or `frameworks` property, even an empty one.
         if (!appConfig.IsFrameworkDependent) return [];
 
-        if (OperatingSystem.IsWindows() && MultilevelLookupMayApply(appConfig.TfmMajorVersion))
+        // Only now, resolving the application's frameworks, does hostfxr read a major version from its tfm.
+        var tfmMajor = appConfig.Tfm is null
+            ? new TfmMajorVersion.Unknown()
+            : CompatMajorVersion(TfmUnits(appConfig.Tfm), OperatingSystem.IsWindows() ? 32 : IntPtr.Size * 8);
+        if (tfmMajor is TfmMajorVersion.Overflows)
+            throw new NotSupportedException(
+                $"The runtimeconfig at {configFilePath} (or its runtimeconfig.dev.json) has the `tfm` '{appConfig.Tfm}', whose major version is too large for an unsigned long: hostfxr reads it with std::stoul, which throws, and the host aborts.");
+
+        if (OperatingSystem.IsWindows() && MultilevelLookupMayApply(tfmMajor))
             throw new NotSupportedException(
                 $"The runtimeconfig at {configFilePath} targets '{appConfig.Tfm}', for which hostfxr on Windows may also search the global .NET installations (multi-level lookup), and this library does not model that. Setting DOTNET_MULTILEVEL_LOOKUP=0 turns it off.");
 
@@ -369,20 +374,31 @@ public static partial class DotnetRuntime
         var devPath = path.Substring(0, path.Length - ".json".Length) + ".dev.json";
 
         // hostfxr reads the dev file first, and ignores it if it cannot read or parse it.
+        HostString? devTfm = null;
         switch (ReadHostJson(devPath))
         {
             case HostJsonFile.Unknowable unknowable:
                 return new ConfigForResolution.Unsupported(unknowable.Reason);
             case HostJsonFile.Parsed { Root: var devRoot }:
                 if (devRoot.FirstMember("runtimeOptions") is HostJsonValue.Object devOptions)
+                {
                     foreach (var name in DevResolutionProperties)
                         if (devOptions.FirstMember(name) is not null)
                             return new ConfigForResolution.Unsupported(
                                 $"The runtimeconfig.dev.json at {devPath} sets `{name}`, which affects framework resolution, and this library does not model a runtimeconfig.dev.json.");
+
+                    ConfigForResolution? failure;
+                    (devTfm, failure) = ReadTfm(
+                        devOptions,
+                        what => new ConfigForResolution.Unsupported(
+                            $"The runtimeconfig.dev.json at {devPath} has {what}, with which hostfxr's behaviour is undefined."));
+                    if (failure is not null) return failure;
+                }
+
                 break;
         }
 
-        return ReadHostJson(path) switch
+        var config = ReadHostJson(path) switch
         {
             // hostfxr's runtime_config_t::ensure_parsed: "Not existing is not an error."
             HostJsonFile.Absent => new ConfigForResolution.Absent(),
@@ -391,6 +407,12 @@ public static partial class DotnetRuntime
             HostJsonFile.Parsed parsed => ParseConfig(parsed.Root, path),
             var other => throw new InvalidOperationException($"unrecognised file outcome {other}")
         };
+
+        // hostfxr reads both files into one runtime_config_t, so the dev file's tfm stands unless the
+        // runtimeconfig.json has one of its own.
+        return config is ConfigForResolution.Present { Config: { Tfm: null } present } && devTfm is not null
+            ? new ConfigForResolution.Present(present with { Tfm = devTfm })
+            : config;
     }
 
     /// <summary>
@@ -476,8 +498,7 @@ public static partial class DotnetRuntime
             return new ConfigForResolution.Invalid($"The runtimeconfig at {path} has no `runtimeOptions`.");
 
         if (optionsValue is HostJsonValue.Null)
-            return new ConfigForResolution.Present(
-                new HostRuntimeConfig(false, [], null, new TfmMajorVersion.Unknown()));
+            return new ConfigForResolution.Present(new HostRuntimeConfig(false, [], null));
 
         if (optionsValue is not HostJsonValue.Object options)
             return new ConfigForResolution.Invalid(
@@ -531,32 +552,8 @@ public static partial class DotnetRuntime
                 return new ConfigForResolution.Unsupported(
                     $"The runtimeconfig at {path} sets `{unmodelled}`, which hostfxr honours and this library does not model.");
 
-        string? tfm = null;
-        TfmMajorVersion tfmMajor = new TfmMajorVersion.Unknown();
-        if (options.FirstMember("tfm") is { } tfmValue)
-        {
-            if (tfmValue is not HostJsonValue.String { Value: var tfmString })
-                return Undefined("a `tfm` which is not a string");
-            if (tfmString.ContainsNul) return Undefined("a `tfm` holding NUL");
-            tfm = tfmString.ToString();
-
-            // hostfxr holds the tfm as UTF-16 on Windows, where every string is UTF-8, and as its bytes elsewhere.
-            int[] units;
-            if (OperatingSystem.IsWindows())
-            {
-                Debug.Assert(tfmString.Text is not null, "on Windows the host's reader refuses a string not UTF-8");
-                units = tfmString.Text!.Select(c => (int)c).ToArray();
-            }
-            else
-            {
-                units = tfmString.Bytes.ToArray().Select(b => (int)b).ToArray();
-            }
-
-            tfmMajor = CompatMajorVersion(units, OperatingSystem.IsWindows() ? 32 : IntPtr.Size * 8);
-            if (tfmMajor is TfmMajorVersion.Overflows)
-                return new ConfigForResolution.Unsupported(
-                    $"The runtimeconfig at {path} has the `tfm` '{tfm}', whose major version is too large for an unsigned long: hostfxr reads it with std::stoul, which throws, and the host aborts.");
-        }
+        var (tfm, tfmFailure) = ReadTfm(options, Undefined);
+        if (tfmFailure is not null) return tfmFailure;
 
         var frameworkDependent = false;
         var references = new List<FrameworkReference>();
@@ -607,7 +604,7 @@ public static partial class DotnetRuntime
             }
         }
 
-        return new ConfigForResolution.Present(new HostRuntimeConfig(frameworkDependent, references, tfm, tfmMajor));
+        return new ConfigForResolution.Present(new HostRuntimeConfig(frameworkDependent, references, tfm));
     }
 
     /// <summary>
@@ -804,13 +801,40 @@ public static partial class DotnetRuntime
     /// </summary>
     /// <param name="IsFrameworkDependent">Whether it has a <c>framework</c> or <c>frameworks</c> property.</param>
     /// <param name="References">The framework references it makes, in its order.</param>
-    /// <param name="Tfm">Its <c>tfm</c>, if it has one, for messages.</param>
-    /// <param name="TfmMajorVersion">The major version hostfxr reads from its <c>tfm</c>.</param>
+    /// <param name="Tfm">
+    ///     Its <c>tfm</c>, if it has one: for an application, its runtimeconfig.dev.json's if its runtimeconfig.json
+    ///     has none.
+    /// </param>
     private sealed record HostRuntimeConfig(
         bool IsFrameworkDependent,
         IReadOnlyList<FrameworkReference> References,
-        string? Tfm,
-        TfmMajorVersion TfmMajorVersion);
+        HostString? Tfm);
+
+    /// <summary>
+    ///     The <c>tfm</c> of <paramref name="options" />, if it has one, as <c>runtime_config_t::parse_opts</c>
+    ///     takes it with <c>GetString</c>; or why hostfxr's behaviour with it is undefined.
+    /// </summary>
+    private static (HostString? Tfm, ConfigForResolution? Failure) ReadTfm(
+        HostJsonValue.Object options,
+        Func<string, ConfigForResolution> undefined)
+    {
+        if (options.FirstMember("tfm") is not { } tfmValue) return (null, null);
+        if (tfmValue is not HostJsonValue.String { Value: var tfm }) return (null, undefined("a `tfm` which is not a string"));
+        // hostfxr reads strings up to a NUL.
+        if (tfm.ContainsNul) return (null, undefined("a `tfm` holding NUL"));
+        return (tfm, null);
+    }
+
+    /// <summary>
+    ///     <paramref name="tfm" />'s code units as hostfxr holds them: UTF-16 on Windows, where every string the
+    ///     host's reader accepts is UTF-8, and bytes elsewhere.
+    /// </summary>
+    private static int[] TfmUnits(HostString tfm)
+    {
+        if (!OperatingSystem.IsWindows()) return tfm.Bytes.ToArray().Select(b => (int)b).ToArray();
+        Debug.Assert(tfm.Text is not null, "on Windows the host's reader refuses a string which is not UTF-8");
+        return tfm.Text!.Select(c => (int)c).ToArray();
+    }
 
     /// <summary>
     ///     What hostfxr's <c>runtime_config_t::get_compat_major_version_from_tfm</c> makes of a tfm. This is
