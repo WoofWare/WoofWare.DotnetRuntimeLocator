@@ -57,8 +57,11 @@ module TestHostJson =
         | NotAnObject
         | Unknowable
 
-    let private ourOutcome (platform : HostPlatform) (file : byte[]) : Outcome =
-        match HostJson.Parse (file, platform) with
+    /// A page size, for examples which do not depend on it.
+    let private pageSize = 4096
+
+    let private outcomeOfParse (parse : HostJsonParse) : Outcome =
+        match parse with
         | :? HostJsonParse.Parsed -> Outcome.Parsed
         | :? HostJsonParse.Unknowable -> Outcome.Unknowable
         | :? HostJsonParse.Rejected as r ->
@@ -72,16 +75,30 @@ module TestHostJson =
                 failwith $"unexpected rejection: %s{r.Reason}"
         | other -> failwith $"unrecognised parse outcome %O{other}"
 
+    /// What every generation of the host's reader makes of `file`, if they agree.
+    let private ourOutcome (platform : HostPlatform) (file : byte[]) : Outcome =
+        HostJson.Parse (file, platform, pageSize) |> outcomeOfParse
+
+    /// What one generation of the host's reader makes of `file`.
+    let private ourOutcomeAs (reader : HostJsonReader) (platform : HostPlatform) (file : byte[]) : Outcome =
+        HostJson.ParseAs (file, platform, reader, pageSize) |> outcomeOfParse
+
     let private parseOk (platform : HostPlatform) (file : byte[]) : HostJsonValue.Object =
-        match HostJson.Parse (file, platform) with
+        match HostJson.Parse (file, platform, pageSize) with
         | :? HostJsonParse.Parsed as p -> p.Root
         | other -> failwith $"expected a parse, got %O{other}"
 
-    /// The real `dotnet` muxer running these tests.
-    let private realMuxer : string =
-        let runtimeDir = DirectoryInfo (RuntimeEnvironment.GetRuntimeDirectory ())
-        let root = runtimeDir.Parent.Parent.Parent.FullName
+    /// A real `dotnet` installation to compare with: its muxer, and the generation of the host's reader its hostfxr
+    /// has.
+    type private OracleHost =
+        {
+            Muxer : string
+            HostFxrVersion : string
+            Reader : HostJsonReader
+        }
 
+    /// The installation at `root`, whose muxer runs the highest hostfxr in its host/fxr.
+    let private oracleHost (root : string) : OracleHost =
         let muxer =
             Path.Combine (
                 root,
@@ -92,15 +109,52 @@ module TestHostJson =
             )
 
         if not (File.Exists muxer) then
-            failwith $"expected the dotnet muxer at %s{muxer}"
+            failwith $"expected a dotnet muxer at %s{muxer}"
 
-        muxer
+        let version =
+            Directory.GetDirectories (Path.Combine (root, "host", "fxr"))
+            |> Array.map Path.GetFileName
+            |> Array.maxBy (fun v -> Version.Parse (v.Split('-').[0]))
 
+        let reader =
+            match int (version.Split('.').[0]) with
+            | 7
+            | 8 -> HostJsonReader.Net7To8
+            | 9 -> HostJsonReader.Net9
+            | 10 -> HostJsonReader.Net10
+            | 11 -> HostJsonReader.Net11
+            | _ -> failwith $"hostfxr %s{version} at %s{root} is no generation of the host's reader which is modelled"
+
+        {
+            Muxer = muxer
+            HostFxrVersion = version
+            Reader = reader
+        }
+
+    /// The installation running these tests, and those named in WOOFWARE_TEST_DOTNET_HOSTS, which the development
+    /// shell sets to installations of the other generations of the host's reader.
+    let private oracleHosts : Lazy<OracleHost list> =
+        lazy
+            let running =
+                DirectoryInfo(RuntimeEnvironment.GetRuntimeDirectory ())
+                    .Parent.Parent.Parent.FullName
+
+            let others =
+                match Environment.GetEnvironmentVariable "WOOFWARE_TEST_DOTNET_HOSTS" with
+                | null -> []
+                | roots ->
+                    roots.Split (Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                    |> List.ofArray
+
+            running :: others |> List.map oracleHost
+
+    /// hostfxr 10 and 11 report a parse failure one way, and hostfxr 7 to 9 another.
     let private parseFailure =
-        Regex @"JSON parsing exception: (?<message>.*) \[offset (?<offset>\d+): line \d+, column \d+\]"
+        Regex
+            @"JSON parsing exception: (?<message>.*) \[offset (?<offset>\d+): line \d+, column \d+\]|A JSON parsing exception occurred in \[.*?\], offset (?<offset>\d+) \(line \d+, column \d+\): (?<message>.*)"
 
-    /// What the real host makes of `file` as an application's runtimeconfig.json, read from its trace.
-    let private hostOutcome (file : byte[]) : Outcome =
+    /// What the real host `muxer` makes of `file` as an application's runtimeconfig.json, read from its trace.
+    let private hostOutcome (muxer : string) (file : byte[]) : Outcome =
         let dir =
             Path.Combine (Path.GetTempPath (), "locator-hostjson-" + Path.GetRandomFileName ())
 
@@ -112,7 +166,7 @@ module TestHostJson =
             File.WriteAllBytes (Path.Combine (dir, "app.runtimeconfig.json"), file)
             let traceFile = Path.Combine (dir, "trace.txt")
 
-            let psi = ProcessStartInfo (realMuxer, [ "exec" ; appDll ])
+            let psi = ProcessStartInfo (muxer, [ "exec" ; appDll ])
             psi.RedirectStandardOutput <- true
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
@@ -143,21 +197,28 @@ module TestHostJson =
             stderr.Wait ()
 
             let trace = File.ReadAllText traceFile
-
-            if not (trace.Contains "Failed to parse file [") then
-                Outcome.Parsed
-            else
-
             let m = parseFailure.Match trace
 
             if m.Success then
-                Outcome.ParseError (m.Groups.["message"].Value, int m.Groups.["offset"].Value)
+                Outcome.ParseError (m.Groups.["message"].Value.TrimEnd (), int m.Groups.["offset"].Value)
             elif trace.Contains "Expected a JSON object" then
                 Outcome.NotAnObject
-            else
+            elif
+                trace.Contains "Failed to parse file ["
+                || trace.Contains "Cannot use file stream"
+            then
                 failwith $"could not read the host's verdict from its trace:\n%s{trace}"
+            else
+                Outcome.Parsed
         finally
             Directory.Delete (dir, true)
+
+    /// Off Windows, check that every real host's outcome for `file` is what its generation of the reader says.
+    let private assertEveryHostAgrees (file : byte[]) : unit =
+        if not (OperatingSystem.IsWindows ()) then
+            for host in oracleHosts.Force () do
+                hostOutcome host.Muxer file
+                |> shouldEqual (ourOutcomeAs host.Reader HostPlatform.Unix file)
 
     /// `file` legibly: printable ASCII as itself, everything else as an escape.
     let private describe (file : byte[]) : string =
@@ -491,7 +552,24 @@ module TestHostJson =
     /// content after it, and sometimes a generated value in place of the whole document.
     let private genDocument : Gen<byte[]> =
         gen {
-            let! bom = Gen.frequency [ 9, Gen.constant [||] ; 1, Gen.constant [| 0xEFuy ; 0xBBuy ; 0xBFuy |] ]
+            // A byte-order mark, and the stray pieces of one which hostfxr 11 skips and the others do not.
+            let! bom =
+                Gen.frequency
+                    [
+                        16, Gen.constant [||]
+                        2, Gen.constant [| 0xEFuy ; 0xBBuy ; 0xBFuy |]
+                        1,
+                        genBytes
+                            [
+                                [| 0xEFuy ; 0xBBuy ; 0xBFuy ; 0xEFuy ; 0xBBuy ; 0xBFuy |]
+                                [| 0xEFuy ; 0xBBuy ; 0xBFuy ; 0xBBuy |]
+                                [| 0xEFuy ; 0xBBuy ; 0xBFuy ; 0xEFuy ; 0xBFuy |]
+                                [| 0xEFuy ; 0xBBuy |]
+                                [| 0xBFuy |]
+                                [| 0xEFuy ; 0xBBuy ; 0xBEuy |]
+                            ]
+                    ]
+
             let! spaces = Gen.listOfLength 9 genSpace
             let! value = Gen.sized (fun size -> genValue (min size 30))
 
@@ -536,37 +614,91 @@ module TestHostJson =
             return Array.concat [ bom ; body ; trailing ]
         }
 
+    /// Every generation of the host's reader has a real host to compare with. Off Windows, the development shell
+    /// provides them; run the tests inside it.
     [<Test>]
     [<Platform(Exclude = "Win")>]
-    let ``the reader agrees with the real host on generated documents`` () =
-        let outcomes = Collections.Generic.List<Outcome> ()
+    let ``there is a real host for every generation of the reader`` () =
+        oracleHosts.Force ()
+        |> List.map _.Reader
+        |> List.distinct
+        |> List.sort
+        |> shouldEqual (List.ofSeq HostJson.Readers)
 
-        let property (file : byte[]) : unit =
-            let ours = ourOutcome HostPlatform.Unix file
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``each generation of the reader agrees with its real host on generated documents`` () =
+        for host in oracleHosts.Force () do
+            let outcomes = Collections.Generic.List<Outcome> ()
 
-            if ours <> Outcome.Unknowable then
-                let host = hostOutcome file
-                outcomes.Add host
+            let property (file : byte[]) : unit =
+                // The page size where this runs, which is where the real host runs.
+                let ours =
+                    HostJson.ParseAs (file, HostPlatform.Unix, host.Reader, Environment.SystemPageSize)
+                    |> outcomeOfParse
 
-                if ours <> host then
-                    failwith $"for the document\n%s{describe file}\nthe host's outcome was %A{host} and ours %A{ours}"
+                if ours <> Outcome.Unknowable then
+                    let theirs = hostOutcome host.Muxer file
+                    outcomes.Add theirs
 
-        Check.One (Config.QuickThrowOnFailure.WithMaxTest 400, Prop.forAll (Arb.fromGen genDocument) property)
+                    if ours <> theirs then
+                        failwith
+                            $"for the document\n%s{describe file}\nhostfxr %s{host.HostFxrVersion}'s outcome was %A{theirs} and that of %A{host.Reader} was %A{ours}"
 
-        // Guard against a generator which only ever produces one outcome, which would make the comparison vacuous.
-        let parsed = outcomes |> Seq.filter ((=) Outcome.Parsed) |> Seq.length
+            Check.One (Config.QuickThrowOnFailure.WithMaxTest 400, Prop.forAll (Arb.fromGen genDocument) property)
 
-        let failed =
-            outcomes
-            |> Seq.filter (
-                function
-                | Outcome.ParseError _ -> true
-                | _ -> false
-            )
-            |> Seq.length
+            // Guard against a generator which only ever produces one outcome, which would make the comparison
+            // vacuous.
+            let parsed = outcomes |> Seq.filter ((=) Outcome.Parsed) |> Seq.length
 
-        parsed |> shouldBeGreaterThan (outcomes.Count / 10)
-        failed |> shouldBeGreaterThan (outcomes.Count / 10)
+            let failed =
+                outcomes
+                |> Seq.filter (
+                    function
+                    | Outcome.ParseError _ -> true
+                    | _ -> false
+                )
+                |> Seq.length
+
+            parsed |> shouldBeGreaterThan (outcomes.Count / 10)
+            failed |> shouldBeGreaterThan (outcomes.Count / 10)
+
+    /// The reader answers only where every generation gives the same answer.
+    [<Test>]
+    let ``the reader answers only where every generation agrees`` () =
+        let property (file : byte[], windows : bool) : unit =
+            let platform = if windows then HostPlatform.Windows else HostPlatform.Unix
+
+            let each =
+                HostJson.Readers
+                |> Seq.map (fun r -> HostJson.ParseAs (file, platform, r, pageSize))
+                |> List.ofSeq
+
+            match HostJson.Parse (file, platform, pageSize) with
+            | :? HostJsonParse.Parsed as p ->
+                for e in each do
+                    match e with
+                    | :? HostJsonParse.Parsed as q -> tree q.Root |> shouldEqual (tree p.Root)
+                    | other -> failwith $"answered %O{p} where one generation says %O{other}"
+            | :? HostJsonParse.Rejected ->
+                for e in each do
+                    (e :? HostJsonParse.Rejected) |> shouldEqual true
+            | :? HostJsonParse.Unknowable ->
+                let agreeing =
+                    (each |> List.forall (fun e -> e :? HostJsonParse.Rejected))
+                    || (each
+                        |> List.forall (fun e ->
+                            match e, each.Head with
+                            | (:? HostJsonParse.Parsed as a), (:? HostJsonParse.Parsed as b) ->
+                                tree a.Root = tree b.Root
+                            | _ -> false
+                        ))
+
+                agreeing |> shouldEqual false
+            | other -> failwith $"unrecognised parse outcome %O{other}"
+
+        let gen = Gen.zip genDocument (ArbMap.defaults |> ArbMap.generate<bool>)
+        Check.One (Config.QuickThrowOnFailure.WithMaxTest 2000, Prop.forAll (Arb.fromGen gen) property)
 
     // ------------------------------------------------------------------
     // Properties which need no host.
@@ -667,7 +799,7 @@ module TestHostJson =
         | JNull -> "null"
         | JBool true -> "true"
         | JBool false -> "false"
-        | JInt i -> i.ToString ()
+        | JInt i -> i.ToString (Globalization.CultureInfo.InvariantCulture)
         | JReal r -> r
         | JString s -> quote s
         | JArray items ->
@@ -801,7 +933,7 @@ module TestHostJson =
 
     [<Test>]
     let ``an empty file is refused`` () =
-        match HostJson.Parse ([||], HostPlatform.Unix) with
+        match HostJson.Parse ([||], HostPlatform.Unix, pageSize) with
         | :? HostJsonParse.Rejected as r -> r.Reason |> shouldContainText "empty"
         | other -> failwith $"expected a rejection, got %O{other}"
 
@@ -839,25 +971,40 @@ module TestHostJson =
         value.ContainsNul |> shouldEqual true
         string<HostString> (value.TruncatedAtNul ()) |> shouldEqual "a"
 
-    /// A `\u` escape of a surrogate must be a high surrogate followed at once by an escaped low one.
-    [<TestCase("\\uD83D\\uDE00", true)>]
-    [<TestCase("\\uD800", false)>]
-    [<TestCase("\\uD800x", false)>]
-    [<TestCase("\\uD800\\u0041", false)>]
-    [<TestCase("\\uDBFF\\uDBFF", false)>]
-    [<TestCase("\\uDC00", false)>]
-    [<TestCase("\\uDC00\\uDC00", false)>]
-    [<TestCase("\\uDC00\\uD800", false)>]
-    let ``surrogate escapes must pair`` (escaped : string, parses : bool) =
-        let file = $"""{{"k": "a%s{escaped}"}}"""
+    /// A `\u` escape of a surrogate must be a high surrogate followed at once by an escaped low one; except that
+    /// hostfxr 7 and 8 take an escaped low surrogate on its own as it is. So a file holding one is read differently
+    /// by different hosts, and no answer is given for it.
+    [<TestCase("\\uD83D\\uDE00", true, true)>]
+    [<TestCase("\\uD800", false, false)>]
+    [<TestCase("\\uD800x", false, false)>]
+    [<TestCase("\\uD800\\u0041", false, false)>]
+    [<TestCase("\\uDBFF\\uDBFF", false, false)>]
+    [<TestCase("\\uDC00", true, false)>]
+    [<TestCase("\\uDC00\\uDC00", true, false)>]
+    [<TestCase("\\uDC00\\uD800", false, false)>]
+    let ``surrogate escapes must pair`` (escaped : string, parsesBefore9 : bool, parsesFrom9 : bool) =
+        let file = utf8 $"""{{"k": "a%s{escaped}"}}"""
 
-        match outcomeOf file with
-        | Outcome.Parsed -> parses |> shouldEqual true
-        | Outcome.ParseError ("The surrogate pair in string is invalid.", 8) -> parses |> shouldEqual false
-        | other -> failwith $"unexpected outcome %A{other}"
+        for reader in HostJson.Readers do
+            let parses =
+                if reader = HostJsonReader.Net7To8 then
+                    parsesBefore9
+                else
+                    parsesFrom9
 
-        if not (OperatingSystem.IsWindows ()) then
-            hostOutcome (utf8 file) |> shouldEqual (outcomeOf file)
+            match ourOutcomeAs reader HostPlatform.Unix file with
+            | Outcome.Parsed -> parses |> shouldEqual true
+            | Outcome.ParseError ("The surrogate pair in string is invalid.", _) -> parses |> shouldEqual false
+            | other -> failwith $"unexpected outcome %A{other}"
+
+        let expected =
+            match parsesBefore9, parsesFrom9 with
+            | true, true -> Outcome.Parsed
+            | false, false -> ourOutcomeAs HostJsonReader.Net11 HostPlatform.Unix file
+            | _ -> Outcome.Unknowable
+
+        ourOutcome HostPlatform.Unix file |> shouldEqual expected
+        assertEveryHostAgrees file
 
     /// rapidjson's FindMember finds the first member of a name, compares names exactly (case and all), and decodes
     /// escapes in names as in values.
@@ -896,24 +1043,94 @@ module TestHostJson =
         ourOutcome HostPlatform.Unix (nested 1_000_000)
         |> shouldEqual Outcome.Unknowable
 
-    /// The host maps the file into memory, and when a parse runs off the end of a file whose length is a whole
-    /// number of pages, it reads memory which may not be mapped.
+    /// hostfxr 10 maps the file into memory and parses it as a C string, so when a parse runs off the end of a file
+    /// whose length is a whole number of pages, it reads memory which may not be mapped. The other generations do
+    /// not: hostfxr 7 to 9 read a copy with a NUL after it, and hostfxr 11 reads with a bound.
     [<Test>]
-    let ``running off the end of a file a whole number of pages long is unknowable`` () =
+    let ``hostfxr 10 running off the end of a file a whole number of pages long is unknowable`` () =
         let unterminated (length : int) =
             let start = utf8 "{\"k\": \""
             Array.append start (Array.create (length - start.Length) (byte 'a'))
 
-        ourOutcome HostPlatform.Unix (unterminated 4096)
+        let missingQuote (offset : int) =
+            Outcome.ParseError ("Missing a closing quotation mark in string.", offset)
+
+        for reader in HostJson.Readers do
+            let expected =
+                if reader = HostJsonReader.Net10 then
+                    Outcome.Unknowable
+                else
+                    missingQuote 4096
+
+            HostJson.ParseAs (unterminated 4096, HostPlatform.Unix, reader, 4096)
+            |> outcomeOfParse
+            |> shouldEqual expected
+
+            // With bigger pages, the same file ends partway through one.
+            HostJson.ParseAs (unterminated 4096, HostPlatform.Unix, reader, 16384)
+            |> outcomeOfParse
+            |> shouldEqual (missingQuote 4096)
+
+            HostJson.ParseAs (unterminated 4095, HostPlatform.Unix, reader, 4096)
+            |> outcomeOfParse
+            |> shouldEqual (missingQuote 4095)
+
+        HostJson.Parse (unterminated 4096, HostPlatform.Unix, 4096)
+        |> outcomeOfParse
         |> shouldEqual Outcome.Unknowable
 
-        ourOutcome HostPlatform.Unix (unterminated 4095)
-        |> shouldEqual (Outcome.ParseError ("Missing a closing quotation mark in string.", 4095))
+        HostJson.Parse (unterminated 4096, HostPlatform.Unix, 16384)
+        |> outcomeOfParse
+        |> shouldEqual (missingQuote 4096)
 
         // A complete document never reads past its closing brace, so its length does not matter.
         let complete = utf8 ("{\"k\": \"" + String.replicate (4096 - 9) "a" + "\"}")
         complete.Length |> shouldEqual 4096
         ourOutcome HostPlatform.Unix complete |> shouldEqual Outcome.Parsed
+
+    /// hostfxr 11 reads through rapidjson's EncodedInputStream, which skips each of EF, BB and BF that comes next,
+    /// after the host has already skipped a whole byte-order mark. The other generations skip only the one whole
+    /// byte-order mark.
+    [<TestCase("EF BB BF EF BB BF")>]
+    [<TestCase("EF BB BF BB BF")>]
+    [<TestCase("EF BB BF EF BF")>]
+    [<TestCase("BF")>]
+    [<TestCase("BB")>]
+    let ``hostfxr 11 skips stray pieces of a byte-order mark`` (prefix : string) =
+        let file =
+            Array.append (Convert.FromHexString (prefix.Replace (" ", ""))) (utf8 """{"k": 1}""")
+
+        for reader in HostJson.Readers do
+            match ourOutcomeAs reader HostPlatform.Unix file with
+            | Outcome.Parsed -> reader |> shouldEqual HostJsonReader.Net11
+            | Outcome.ParseError ("Invalid value.", 0) -> reader |> shouldNotEqual HostJsonReader.Net11
+            | other -> failwith $"unexpected outcome %A{other} for %A{reader}"
+
+        ourOutcome HostPlatform.Unix file |> shouldEqual Outcome.Unknowable
+        assertEveryHostAgrees file
+
+    /// On Windows, hostfxr 7 to 9 read the file through a text-mode stream, which may stop at a Ctrl-Z. A parse which
+    /// reaches one is unknowable; one which finishes first is not.
+    [<Test>]
+    let ``on Windows a Ctrl-Z which hostfxr 7 to 9 reach is unknowable`` () =
+        let reached = utf8 "{\"k\": 1 /* \u001A */}"
+        let notReached = utf8 "{\"k\": 1} \u001A"
+
+        for reader in HostJson.Readers do
+            let expected =
+                if reader = HostJsonReader.Net7To8 || reader = HostJsonReader.Net9 then
+                    Outcome.Unknowable
+                else
+                    Outcome.Parsed
+
+            ourOutcomeAs reader HostPlatform.Windows reached |> shouldEqual expected
+            ourOutcomeAs reader HostPlatform.Unix reached |> shouldEqual Outcome.Parsed
+
+            ourOutcomeAs reader HostPlatform.Windows notReached
+            |> shouldEqual Outcome.Parsed
+
+        ourOutcome HostPlatform.Windows reached |> shouldEqual Outcome.Unknowable
+        ourOutcome HostPlatform.Unix reached |> shouldEqual Outcome.Parsed
 
     /// The numbers whose classification decides whether a document parses at all: rapidjson's double conversion,
     /// reproduced. The near-maximum 309-digit integer is one which fused multiply-add would overflow and unfused
@@ -943,8 +1160,7 @@ module TestHostJson =
         | Outcome.ParseError ("Number too big to be stored in double.", 6) -> parses |> shouldEqual false
         | other -> failwith $"unexpected outcome %A{other}"
 
-        if not (OperatingSystem.IsWindows ()) then
-            hostOutcome (utf8 file) |> shouldEqual (outcomeOf file)
+        assertEveryHostAgrees (utf8 file)
 
     [<TestCase("-0", "0")>]
     [<TestCase("-9223372036854775808", "-9223372036854775808")>]
@@ -952,7 +1168,12 @@ module TestHostJson =
     let ``integers are held as integers`` (token : string, expected : string) =
         parseOk HostPlatform.Unix (utf8 $"""{{"k": %s{token}}}""")
         |> tree
-        |> shouldEqual (TObject [ "k", TInt (Int128.Parse expected) ])
+        |> shouldEqual (
+            TObject
+                [
+                    "k", TInt (Int128.Parse (expected, Globalization.CultureInfo.InvariantCulture))
+                ]
+        )
 
     [<TestCase("18446744073709551616")>]
     [<TestCase("-9223372036854775809")>]

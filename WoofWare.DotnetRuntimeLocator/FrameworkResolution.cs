@@ -41,8 +41,8 @@ public static partial class DotnetRuntime
     ///         resolved in turn. Two references to one framework are reconciled as hostfxr reconciles them, restarting
     ///         the walk when a later reference asks for a higher version than an earlier one was resolved at.
     ///         Runtimeconfig files are read as hostfxr reads them, not as <see cref="DeserializeRuntimeConfig" />
-    ///         does: byte for byte with the host's own JSON reader's rules, so property names are case-sensitive, the
-    ///         first of two equal names counts, and comments are allowed.
+    ///         does: byte for byte with the rules of the host's own JSON reader in hostfxr 7 to 11, so property names
+    ///         are case-sensitive, the first of two equal names counts, and comments are allowed.
     ///     </para>
     ///     <para>
     ///         The answer is in the order of hostfxr's own list, less the application, which hostfxr puts first. A
@@ -70,7 +70,8 @@ public static partial class DotnetRuntime
     ///         whose target ends in `/` but is not a directory; a path (to the DLL, the `dotnet` binary or a
     ///         runtimeconfig) through more symbolic links than the lowest platform's realpath follows; a runtimeconfig
     ///         nested more than a thousand levels deep, where the host's own reader may run out of stack, or one which
-    ///         ends, unfinished, exactly at a page boundary, where the host's reader runs off the end of the file; a
+    ///         hostfxr 7 to 11 read differently from each other (one holding the escape of a lone low surrogate, say,
+    ///         or ending unfinished at a page boundary), since which of them reads it depends on what is installed; a
     ///         framework name which is not UTF-8 or which holds a NUL; and a few malformed values on which hostfxr's
     ///         behaviour is undefined, such as a framework name which is not a string.
     ///     </para>
@@ -432,7 +433,7 @@ public static partial class DotnetRuntime
             return new HostJsonFile.Invalid($"hostfxr cannot read {path}: {e.Message}");
         }
 
-        return HostJson.Parse(bytes, HostJson.CurrentPlatform) switch
+        return HostJson.Parse(bytes, HostJson.CurrentPlatform, Environment.SystemPageSize) switch
         {
             HostJsonParse.Parsed parsed => new HostJsonFile.Parsed(parsed.Root),
             HostJsonParse.Rejected rejected => new HostJsonFile.Invalid(

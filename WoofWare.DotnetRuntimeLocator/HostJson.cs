@@ -1,3 +1,5 @@
+// Parts of this file are ported from RapidJSON, which is under the MIT licence: see THIRD-PARTY-NOTICES.md.
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -97,6 +99,36 @@ internal sealed class HostString : IEquatable<HostString>
 }
 
 /// <summary>
+///     One generation of the .NET host's JSON reader. hostfxr reads runtimeconfig files with its own copy of rapidjson
+///     and its own <c>json_parser_t</c>, and both have changed between major versions; these are the generations from
+///     hostfxr 7 to hostfxr 11, each the same across every servicing release of its versions.
+/// </summary>
+internal enum HostJsonReader
+{
+    /// <summary>
+    ///     hostfxr 7 and 8: rapidjson d87b698 reading a NUL-terminated copy of the file, which it reads through a
+    ///     <c>std::ifstream</c>. That rapidjson accepts the escape of a lone low surrogate. On Windows the stream is
+    ///     in text mode.
+    /// </summary>
+    Net7To8,
+
+    /// <summary>hostfxr 9: as hostfxr 7 and 8, but with rapidjson 3f73eda, which refuses a lone low surrogate.</summary>
+    Net9,
+
+    /// <summary>
+    ///     hostfxr 10: rapidjson 24b5e7a reading the file mapped into memory, with no NUL after it; reading past the
+    ///     file's end reads the rest of its last page, and then whatever follows that page.
+    /// </summary>
+    Net10,
+
+    /// <summary>
+    ///     hostfxr 11: rapidjson 24b5e7a reading the mapped file with a bound, through a stream which skips any of the
+    ///     bytes EF, BB and BF which start what remains after the byte-order mark.
+    /// </summary>
+    Net11
+}
+
+/// <summary>
 ///     A JSON value as the host's rapidjson document holds it. This is
 ///     <c>type HostJsonValue = | Null | True | False | Integer of Int128 | Real of string | String of HostString |
 ///     Array of HostJsonValue list | Object of (HostString * HostJsonValue) list</c>.
@@ -169,6 +201,23 @@ internal abstract record HostJsonValue
             return null;
         }
     }
+
+    /// <summary>
+    ///     Whether <paramref name="a" /> and <paramref name="b" /> are the same value: the same kind, and the same
+    ///     contents, member names and order included.
+    /// </summary>
+    public static bool Same(HostJsonValue a, HostJsonValue b)
+    {
+        return (a, b) switch
+        {
+            (Array x, Array y) => x.Items.Count == y.Items.Count && x.Items.Zip(y.Items).All(p => Same(p.First, p.Second)),
+            (Object x, Object y) => x.Members.Count == y.Members.Count && x.Members.Zip(y.Members)
+                .All(p => p.First.Key.Equals(p.Second.Key) && Same(p.First.Value, p.Second.Value)),
+            (Array, _) or (_, Array) or (Object, _) or (_, Object) => false,
+            // The rest are records of values with value equality.
+            _ => a.Equals(b)
+        };
+    }
 }
 
 /// <summary>
@@ -195,23 +244,23 @@ internal abstract record HostJsonParse
 }
 
 /// <summary>
-///     The JSON reader of the .NET host, which hostfxr and hostpolicy both use to read runtimeconfig files: the
-///     host's <c>json_parser_t::parse_file</c>, which is rapidjson's recursive reader with the flags
-///     <c>kParseStopWhenDoneFlag | kParseCommentsFlag</c>, reproduced byte for byte.
+///     The JSON reader of the .NET host, which hostfxr uses to read runtimeconfig files: the host's
+///     <c>json_parser_t::parse_file</c>, which is rapidjson's recursive reader with the flags
+///     <c>kParseStopWhenDoneFlag | kParseCommentsFlag</c>, reproduced byte for byte for each generation of it in
+///     <see cref="HostJsonReader" />.
 /// </summary>
 /// <remarks>
 ///     <para>
 ///         The file is read as bytes. A UTF-8 byte-order mark is skipped; no other encoding is detected, so a UTF-16
-///         file fails on its first byte. The input ends at the first NUL byte (rapidjson reads a C string) or at
-///         the end of the file. Comments of both kinds are allowed wherever whitespace is, and the only whitespace
+///         file fails on its first byte. The input ends at the first NUL byte or at the end of the file. Comments of both kinds are allowed wherever whitespace is, and the only whitespace
 ///         is space, tab, carriage return and line feed; a <c>//</c> comment ends only at a line feed. Parsing stops
 ///         as soon as the first value is complete, so anything after it is ignored. That value must be an object.
 ///         Member names are case-sensitive and duplicates are kept, in order.
 ///     </para>
 ///     <para>
 ///         A string may not hold a raw control character, may hold only the escapes JSON defines, and may not hold
-///         an unpaired surrogate escape. On Windows its other bytes must be well-formed UTF-8; on Unix they are not
-///         checked at all.
+///         an unpaired surrogate escape (except that hostfxr 7 and 8 allow a lone low one). On Windows its other
+///         bytes must be well-formed UTF-8; on Unix they are not checked at all.
 ///     </para>
 ///     <para>
 ///         A number is held as an integer when it has no fraction or exponent and fits in
@@ -221,10 +270,16 @@ internal abstract record HostJsonParse
 ///         alone is too big) and a 310-digit integer however small an exponent follows it.
 ///     </para>
 ///     <para>
-///         Two things are refused as unknowable rather than given an answer: nesting more than
+///         Some things are refused as unknowable rather than given an answer: nesting more than
 ///         <see cref="MaxDepth" /> deep, because rapidjson parses by recursion and at some depth the host runs out of
-///         stack and crashes; and a parse which reads past the last byte of the file into a page of memory which may
-///         not be mapped.
+///         stack and crashes; for hostfxr 10, a parse which reads past the last byte of the file into a page of memory
+///         which may not be mapped; and for hostfxr 7 to 9 on Windows, a parse which reaches a Ctrl-Z (0x1A), which
+///         the text-mode stream they read the file through may take as the end of the file. (That stream also turns
+///         each CR LF into LF, which changes no outcome, only the offsets in error messages, which are not modelled.)
+///     </para>
+///     <para>
+///         <see cref="Parse" /> answers only where every generation gives the same answer, because which hostfxr
+///         reads a file depends on what is installed when the application is launched.
 ///     </para>
 /// </remarks>
 internal static class HostJson
@@ -236,12 +291,6 @@ internal static class HostJson
     ///     either, and far above anything a build tool writes: the SDK's runtimeconfig files are four deep.
     /// </summary>
     internal const int MaxDepth = 1000;
-
-    /// <summary>
-    ///     The smallest page size any host may run with. The host maps the file into memory, and rapidjson may read
-    ///     past its last byte; the rest of that page reads as zero, but the page after it need not be mapped at all.
-    /// </summary>
-    private const int SmallestPageSize = 4096;
 
     /// <summary>
     ///     The longest file this will read. Far longer than any runtimeconfig, and short enough that no count rapidjson
@@ -295,32 +344,104 @@ internal static class HostJson
         return table;
     }
 
+    /// <summary>The generations of the host's reader, oldest first.</summary>
+    internal static readonly IReadOnlyList<HostJsonReader> Readers = Enum.GetValues<HostJsonReader>();
+
     /// <summary>
-    ///     Read <paramref name="file" />, the whole contents of a runtimeconfig file, as the host's
-    ///     <c>json_parser_t::parse_file</c> reads it on <paramref name="platform" />.
+    ///     Read <paramref name="file" />, the whole contents of a runtimeconfig file, as every generation of the host's
+    ///     <c>json_parser_t::parse_file</c> reads it on <paramref name="platform" />, and give their answer if they
+    ///     agree. If they do not, which hostfxr reads the file decides what happens, and the answer is
+    ///     <see cref="HostJsonParse.Unknowable" />.
     /// </summary>
-    public static HostJsonParse Parse(byte[] file, HostPlatform platform)
+    /// <param name="file">The file's bytes.</param>
+    /// <param name="platform">The platform the host runs on.</param>
+    /// <param name="pageSize">
+    ///     The size of a page of memory where the host runs, which decides where hostfxr 10 can safely read past the
+    ///     end of the file.
+    /// </param>
+    public static HostJsonParse Parse(byte[] file, HostPlatform platform, int pageSize)
     {
-        // parse_file maps the file into memory, and mapping zero bytes fails.
+        var outcomes = Readers.Select(reader => (reader, outcome: ParseAs(file, platform, reader, pageSize))).ToList();
+
+        if (outcomes.Select(o => o.outcome).OfType<HostJsonParse.Unknowable>().FirstOrDefault() is { } unknowable)
+            return unknowable;
+
+        var newest = outcomes[^1].outcome;
+        var agree = newest switch
+        {
+            HostJsonParse.Parsed parsed => outcomes.All(o =>
+                o.outcome is HostJsonParse.Parsed other && HostJsonValue.Same(parsed.Root, other.Root)),
+            HostJsonParse.Rejected => outcomes.All(o => o.outcome is HostJsonParse.Rejected),
+            _ => throw new InvalidOperationException($"unrecognised parse outcome {newest}")
+        };
+        if (agree) return newest;
+
+        var verdicts = outcomes
+            .GroupBy(o => o.outcome switch
+            {
+                HostJsonParse.Parsed => "parse it",
+                HostJsonParse.Rejected rejected => $"reject it ({rejected.Reason})",
+                var other => throw new InvalidOperationException($"unrecognised parse outcome {other}")
+            })
+            .Select(g => $"{Describe(g.Select(o => o.reader).ToList())} {g.Key}");
+
+        return new HostJsonParse.Unknowable(
+            $"The .NET host's JSON reader has changed between versions, and its versions read this file differently, so what happens depends on which hostfxr is installed: {string.Join("; ", verdicts)}.");
+    }
+
+    /// <summary>A generation of readers, or several, as the hostfxr versions they are.</summary>
+    private static string Describe(IReadOnlyList<HostJsonReader> readers)
+    {
+        static string Versions(HostJsonReader reader)
+        {
+            return reader switch
+            {
+                HostJsonReader.Net7To8 => "7 and 8",
+                HostJsonReader.Net9 => "9",
+                HostJsonReader.Net10 => "10",
+                HostJsonReader.Net11 => "11",
+                _ => throw new ArgumentOutOfRangeException(nameof(reader), reader, null)
+            };
+        }
+
+        return "hostfxr " + string.Join(", ", readers.Select(Versions));
+    }
+
+    /// <summary>
+    ///     Read <paramref name="file" />, the whole contents of a runtimeconfig file, as one generation of the host's
+    ///     <c>json_parser_t::parse_file</c>, <paramref name="reader" />, reads it on <paramref name="platform" />.
+    /// </summary>
+    /// <param name="file">The file's bytes.</param>
+    /// <param name="platform">The platform the host runs on.</param>
+    /// <param name="reader">The generation of the host's reader.</param>
+    /// <param name="pageSize">The size of a page of memory where the host runs.</param>
+    public static HostJsonParse ParseAs(byte[] file, HostPlatform platform, HostJsonReader reader, int pageSize)
+    {
+        Debug.Assert(pageSize > 0 && (pageSize & (pageSize - 1)) == 0, "a page size is a power of two");
+
+        // hostfxr 10 and 11 map the file into memory, and mapping zero bytes fails; hostfxr 7 to 9 read nothing, and
+        // rapidjson finds the document empty.
         if (file.Length == 0)
-            return new HostJsonParse.Rejected("The file is empty, and the host cannot map an empty file to read it.");
+            return new HostJsonParse.Rejected("The file is empty.");
 
         // rapidjson counts string lengths and exponents in 32-bit integers, which a file this large could overflow.
         if (file.Length > MaxFileLength)
             return new HostJsonParse.Unknowable(
                 $"The file is {file.Length} bytes long. Past {MaxFileLength} bytes, rapidjson's 32-bit counts may overflow, and this library does not model that.");
 
-        var reader = new Reader(file, platform);
-        return reader.ParseDocument();
+        return new Reader(file, platform, reader, pageSize).ParseDocument();
     }
 
     /// <summary>
     ///     One pass of rapidjson's reader over one file. Errors are sticky, as rapidjson's are: once one is set,
     ///     every method returns at once without reading further, and the first error is the answer.
     /// </summary>
-    private sealed class Reader(byte[] file, HostPlatform platform)
+    private sealed class Reader(byte[] file, HostPlatform platform, HostJsonReader reader, int pageSize)
     {
-        /// <summary>Where the document starts, after any byte-order mark.</summary>
+        /// <summary>
+        ///     Where the document starts, after any byte-order mark, which every generation skips (only when it is
+        ///     whole) before it gives the rest to rapidjson.
+        /// </summary>
         private readonly int _start = file is [0xEF, 0xBB, 0xBF, ..] ? 3 : 0;
 
         private string? _error;
@@ -338,14 +459,36 @@ internal static class HostJson
         public HostJsonParse ParseDocument()
         {
             _pos = _start;
+
+            // hostfxr 11's rapidjson reads through an EncodedInputStream<UTF8>, whose constructor skips each of the
+            // bytes EF, BB and BF in turn if it comes next.
+            if (reader == HostJsonReader.Net11)
+                foreach (var b in (ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF])
+                    if (Peek() == b)
+                        Take();
+
             var root = ParseRoot();
 
-            // Reading past the end of the file into a page which may not be mapped is a crash on some hosts, and
-            // the parse result on others; whichever way the parse went, no answer can be given.
-            var mapped = (file.Length + SmallestPageSize - 1) / SmallestPageSize * SmallestPageSize;
-            if (_furthestRead >= mapped)
-                return new HostJsonParse.Unknowable(
-                    "The host would read past the end of the file, which is a whole number of pages long, into memory which may not be mapped.");
+            // hostfxr 10 parses the mapped file as a C string, and the file has no NUL after it. Past its end, the
+            // rest of its last page reads as zero; reading past that page is a crash on some hosts, and the parse
+            // result on others, so whichever way the parse went, no answer can be given.
+            if (reader == HostJsonReader.Net10)
+            {
+                var mapped = (file.Length + pageSize - 1) / pageSize * pageSize;
+                if (_furthestRead >= mapped)
+                    return new HostJsonParse.Unknowable(
+                        $"hostfxr 10 would read past the end of the file, which is a whole number of {pageSize}-byte pages long, into memory which may not be mapped.");
+            }
+
+            // hostfxr 7 to 9 read the file through a std::ifstream, which on Windows is in text mode, and the C
+            // runtime's text mode may end the file at a Ctrl-Z. Where the parse never reaches one, it cannot matter.
+            if (platform == HostPlatform.Windows && reader is HostJsonReader.Net7To8 or HostJsonReader.Net9)
+            {
+                var ctrlZ = System.Array.IndexOf(file, (byte)0x1A, _start);
+                if (ctrlZ >= 0 && _furthestRead >= ctrlZ)
+                    return new HostJsonParse.Unknowable(
+                        $"{Describe([reader])} on Windows would read the file as text, and reach a Ctrl-Z (at offset {ctrlZ - _start}), which may end it there.");
+            }
 
             if (_stoppedUnknowable is not null) return new HostJsonParse.Unknowable(_stoppedUnknowable);
             if (_error is not null) return new HostJsonParse.Rejected(_error);
@@ -382,7 +525,9 @@ internal static class HostJson
         private byte Take()
         {
             var c = Peek();
-            _pos++;
+            // hostfxr 11's rapidjson reads a MemoryStream, which stays at its end; the others read a C string, and
+            // can be made to read past its NUL.
+            if (reader != HostJsonReader.Net11 || _pos < file.Length) _pos++;
             return c;
         }
 
@@ -638,7 +783,11 @@ internal static class HostJson
                         Take();
                         var codepoint = ParseHex4(escapeOffset);
                         if (Failed) return null;
-                        if (codepoint is >= 0xD800 and <= 0xDFFF)
+                        // hostfxr 7 and 8's rapidjson checks only a high surrogate, and takes a low one as it is.
+                        var surrogateChecked = reader == HostJsonReader.Net7To8
+                            ? codepoint is >= 0xD800 and <= 0xDBFF
+                            : codepoint is >= 0xD800 and <= 0xDFFF;
+                        if (surrogateChecked)
                         {
                             if (codepoint > 0xDBFF || !Consume('\\') || !Consume('u'))
                             {
