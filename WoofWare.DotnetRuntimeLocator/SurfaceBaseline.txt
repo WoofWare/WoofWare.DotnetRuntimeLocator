@@ -1,5 +1,5 @@
 WoofWare.DotnetRuntimeLocator.ConfigProperties inherit obj
-WoofWare.DotnetRuntimeLocator.ConfigProperties.Parse [static method]: System.Byte [] -> WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult
+WoofWare.DotnetRuntimeLocator.ConfigProperties.Parse [static method]: (System.Byte [], string) -> WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult
 WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult inherit obj
 WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult.Visit [method]: (System.Func<System.Collections.Generic.IReadOnlyDictionary<string, string>, 'TRet>, System.Func<string, 'TRet>, System.Func<string, 'TRet>) -> 'TRet
 WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo inherit obj, implements WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo System.IEquatable

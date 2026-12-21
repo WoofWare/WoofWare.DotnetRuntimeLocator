@@ -90,6 +90,11 @@ public static class ConfigProperties
     ///     properties it hands the runtime, which managed code reads back through <c>AppContext.GetData</c>.
     /// </summary>
     /// <param name="runtimeConfig">The whole contents of the file. This is not modified or kept.</param>
+    /// <param name="rollForwardVariable">
+    ///     The value of the environment variable DOTNET_ROLL_FORWARD in the environment the application is launched
+    ///     in, or null where it is unset (as it usually is). The host reads it with each framework reference, and
+    ///     refuses the file where it names no roll-forward policy.
+    /// </param>
     /// <remarks>
     ///     <para>
     ///         The file is read as hostfxr reads it (see <see cref="HostJson" />): as UTF-8 after an optional byte-order
@@ -106,10 +111,14 @@ public static class ConfigProperties
     ///     </para>
     ///     <para>
     ///         The host reads the file as a runtimeconfig.json, not as a runtimeconfig.dev.json, so a file with no
-    ///         "runtimeOptions" is one it refuses. Nothing else in "runtimeOptions" is checked: a file which the host
-    ///         refuses for some other part of it, such as an unknown "rollForward", is not reported as refused here.
-    ///         Nor is a property whose name the host sets itself, such as <c>TRUSTED_PLATFORM_ASSEMBLIES</c>, though
-    ///         the host refuses to launch an application whose runtimeconfig.json sets one.
+    ///         "runtimeOptions" is one it refuses. It reads the rest of "runtimeOptions" as well, and refuses the file
+    ///         where that is wrong: a "rollForward" which names no policy, a "rollForward" beside an "applyPatches" or
+    ///         a "rollForwardOnNoCandidateFx" anywhere in the file, an "additionalProbingPaths" which is neither a
+    ///         string nor an array, a framework named twice, "includedFrameworks" beside "framework" or "frameworks",
+    ///         and, where there is a framework reference, a DOTNET_ROLL_FORWARD which names no policy. Whether the host
+    ///         then finds the frameworks the file names is not checked. Nor is a property whose name the host sets
+    ///         itself, such as <c>TRUSTED_PLATFORM_ASSEMBLIES</c>, though the host refuses to launch an application
+    ///         whose runtimeconfig.json sets one.
     ///     </para>
     ///     <para>
     ///         This is not the whole property bag: the host adds its own properties, and those of the frameworks the
@@ -126,26 +135,29 @@ public static class ConfigProperties
     ///         which is not an object, on which the host's behaviour is undefined; the property <c>APP_PATHS</c>,
     ///         which from .NET 11 the runtime reads back from its binder, normalised; the property
     ///         <c>STARTUP_HOOKS</c>, before which the host puts <c>DOTNET_STARTUP_HOOKS</c> from the environment the
-    ///         application is launched in; and a file which the generations of hostfxr read differently, or which nests
-    ///         deeper than <see cref="HostJson.MaxDepth" />.
+    ///         application is launched in; a value elsewhere in "runtimeOptions" of a type the host does not check for,
+    ///         on which its behaviour is undefined; and a file which the generations of hostfxr read differently (such
+    ///         as a framework reference with no "version", which hostfxr 7 to 9 read and later ones refuse), or which
+    ///         nests deeper than <see cref="HostJson.MaxDepth" />.
     ///     </para>
     /// </remarks>
-    public static ConfigPropertiesResult Parse(byte[] runtimeConfig)
+    public static ConfigPropertiesResult Parse(byte[] runtimeConfig, string? rollForwardVariable)
     {
         // The host's page size need not be this process's (an x64 host under Rosetta has 4 KiB pages where the arm64
         // one has 16 KiB), so read as if pages were the smallest any platform has: see FrameworkResolution.
-        return Parse(runtimeConfig, HostJson.CurrentPlatform, HostJson.SmallestPageSize);
+        return Parse(runtimeConfig, rollForwardVariable, HostJson.CurrentPlatform, HostJson.SmallestPageSize);
     }
 
     /// <summary>
-    ///     <see cref="Parse(byte[])" />, as the host reads the file on <paramref name="platform" />, with pages of
-    ///     <paramref name="pageSize" /> bytes.
+    ///     <see cref="Parse(byte[], string)" />, as the host reads the file on <paramref name="platform" />, with
+    ///     pages of <paramref name="pageSize" /> bytes.
     /// </summary>
-    internal static ConfigPropertiesResult Parse(byte[] runtimeConfig, HostPlatform platform, int pageSize)
+    internal static ConfigPropertiesResult Parse(byte[] runtimeConfig, string? rollForwardVariable,
+        HostPlatform platform, int pageSize)
     {
         return HostJson.Parse(runtimeConfig, platform, pageSize) switch
         {
-            HostJsonParse.Parsed parsed => FromDocument(parsed.Root),
+            HostJsonParse.Parsed parsed => FromDocument(parsed.Root, rollForwardVariable),
             HostJsonParse.Rejected rejected => ConfigPropertiesResult.HostWouldReject(
                 $"The host cannot read this runtimeconfig.json: {rejected.Reason}"),
             HostJsonParse.Unknowable unknowable => ConfigPropertiesResult.NotReproducible(unknowable.Reason),
@@ -154,39 +166,32 @@ public static class ConfigProperties
     }
 
     /// <summary>
-    ///     hostfxr's <c>runtime_config_t::ensure_parsed</c> and the start of <c>parse_opts</c>, which fill
-    ///     <c>m_properties</c>.
+    ///     hostfxr's <c>runtime_config_t::ensure_parsed</c> and <c>parse_opts</c>, which fill <c>m_properties</c>
+    ///     and then read on, failing the file where the rest of <c>runtimeOptions</c> is wrong.
     /// </summary>
-    private static ConfigPropertiesResult FromDocument(HostJsonValue.Object root)
+    private static ConfigPropertiesResult FromDocument(HostJsonValue.Object root, string? rollForwardVariable)
     {
-        var empty = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(StringComparer.Ordinal));
+        if (root.FirstMember("runtimeOptions") is not { } options)
+            return ConfigPropertiesResult.HostWouldReject(
+                "This runtimeconfig.json has no `runtimeOptions`, so the host counts it as invalid.");
 
-        HostJsonValue.Object options;
-        switch (root.FirstMember("runtimeOptions"))
+        switch (RuntimeOptionsWalk.Walk(options, rollForwardVariable))
         {
-            case null:
-                return ConfigPropertiesResult.HostWouldReject(
-                    "This runtimeconfig.json has no `runtimeOptions`, so the host counts it as invalid.");
-            case HostJsonValue.Null:
-                // parse_opts succeeds at once on a null.
-                return ConfigPropertiesResult.Properties(empty);
-            case HostJsonValue.Object o:
-                options = o;
-                break;
-            case var other:
-                return ConfigPropertiesResult.HostWouldReject(
-                    $"This runtimeconfig.json has a `runtimeOptions` which is a {other.Kind}, where the host requires an object or null.");
-        }
-
-        switch (options.FirstMember("configProperties"))
-        {
-            case null:
-                return ConfigPropertiesResult.Properties(empty);
-            case HostJsonValue.Object configProperties:
+            case OptionsWalk.Read { Options.ConfigProperties: { } configProperties }:
                 return FromConfigProperties(configProperties);
-            case var other:
+            case OptionsWalk.Read:
+                return ConfigPropertiesResult.Properties(
+                    new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(StringComparer.Ordinal)));
+            case OptionsWalk.Invalid invalid:
+                return ConfigPropertiesResult.HostWouldReject(
+                    $"The host refuses this runtimeconfig.json. {invalid.Reason}");
+            case OptionsWalk.Undefined undefined:
                 return ConfigPropertiesResult.NotReproducible(
-                    $"This runtimeconfig.json has a `configProperties` which is a {other.Kind}. The host reads it as an object without checking, which on anything else is undefined behaviour.");
+                    $"The host's behaviour on this runtimeconfig.json is undefined. {undefined.Reason}");
+            case OptionsWalk.Unknowable unknowable:
+                return ConfigPropertiesResult.NotReproducible(unknowable.Reason);
+            case var other:
+                throw new InvalidOperationException($"unrecognised walk outcome {other}");
         }
     }
 

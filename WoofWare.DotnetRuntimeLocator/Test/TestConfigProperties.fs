@@ -40,7 +40,7 @@ module TestConfigProperties =
         )
 
     let private readAs (platform : HostPlatform) (file : byte[]) : Read =
-        ConfigProperties.Parse (file, platform, pageSize) |> ofResult
+        ConfigProperties.Parse (file, null, platform, pageSize) |> ofResult
 
     /// What both platforms make of `file`, which must agree.
     let private read (file : byte[]) : Read =
@@ -609,7 +609,7 @@ module TestConfigProperties =
 
         let expected = readAs HostJson.CurrentPlatform file
 
-        ConfigProperties.Parse file |> ofResult |> shouldEqual expected
+        ConfigProperties.Parse (file, null) |> ofResult |> shouldEqual expected
 
     // ------------------------------------------------------------------
     // The real hosts.
@@ -661,8 +661,13 @@ module TestConfigProperties =
         }
 
     /// What the real host `muxer` does with an application with this runtimeconfig.json, launched with these
-    /// environment variables and none of the host's own; or None if it does not launch the application.
-    let private launch (muxer : string) (environment : (string * string) list) (file : byte[]) : Launched option =
+    /// environment variables and none of the host's own: what the probe found, or the code the host exited with.
+    let private launchOrExit
+        (muxer : string)
+        (environment : (string * string) list)
+        (file : byte[])
+        : Result<Launched, int>
+        =
         let dir =
             Path.Combine (Path.GetTempPath (), "locator-properties-" + Path.GetRandomFileName ())
 
@@ -700,7 +705,7 @@ module TestConfigProperties =
                 if stdout.Result <> "" then
                     failwith $"the probe failed after printing, with %i{proc.ExitCode}:\n%s{stderr.Result}"
 
-                None
+                Error proc.ExitCode
             else
                 match
                     stdout.Result.Split ('\n', StringSplitOptions.RemoveEmptyEntries)
@@ -717,7 +722,7 @@ module TestConfigProperties =
                         |> Seq.filter (fun (name, _) -> not (hostNames.Contains name))
                         |> Map.ofSeq
 
-                    Some
+                    Ok
                         {
                             Runtime = int (runtime.Substring "runtime ".Length)
                             Bag = bag
@@ -725,6 +730,11 @@ module TestConfigProperties =
                 | _ -> failwith $"unrecognised probe output:\n%s{stdout.Result}"
         finally
             Directory.Delete (dir, true)
+
+    /// What the real host `muxer` does with an application with this runtimeconfig.json, launched with these
+    /// environment variables and none of the host's own; or None if it does not launch the application.
+    let private launch (muxer : string) (environment : (string * string) list) (file : byte[]) : Launched option =
+        launchOrExit muxer environment file |> Result.toOption
 
     /// The property bag of an application with this runtimeconfig.json, launched by the real host `muxer`, less the
     /// properties the host sets itself; or None if it does not launch the application.
@@ -874,3 +884,303 @@ module TestConfigProperties =
 
             (host.HostFxrVersion, bag [ "DOTNET_STARTUP_HOOKS", "EnvHook" ])
             |> shouldEqual (host.HostFxrVersion, Some "EnvHook:ConfigHook")
+
+    // ------------------------------------------------------------------
+    // The rest of runtimeOptions, which decides whether the host reads the file at all.
+    // ------------------------------------------------------------------
+
+    /// The code the host exits with when it finds the runtimeconfig.json invalid: the low byte of
+    /// `StatusCode::InvalidConfigFile`.
+    let private invalidConfigFile = 0x93
+
+    /// Whether what a real host did with a file agrees with what `Parse` says: the properties, where it launched the
+    /// probe; a refusal of the file, where it exits with `invalidConfigFile`; and, where `Parse` says the properties,
+    /// a failure other than a refusal of the file, such as not finding a framework, which `Parse` does not speak to.
+    let private agreesWithHost (ours : Read) (theirs : Result<Launched, int>) : bool =
+        match ours, theirs with
+        | Properties p, Ok launched -> p = launched.Bag
+        | Properties _, Error code -> code <> invalidConfigFile
+        | HostWouldReject _, Error code -> code = invalidConfigFile
+        | HostWouldReject _, Ok _ -> false
+        | NotReproducible _, _ -> true
+
+    /// A runtimeconfig.json setting `P` to `v`, with these other members of `runtimeOptions`.
+    let private withOptions (members : string) : byte[] =
+        let comma = if members = "" then "" else ", "
+        utf8 $"""{{ "runtimeOptions": {{ "configProperties": {{ "P": "v" }}%s{comma}%s{members} }} }}"""
+
+    let private netCore =
+        "{ \"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\" }"
+
+    /// `runtime_config_t::parse_opts` and `parse_framework`, which fail the file (so that the host refuses to launch
+    /// the application) on a `rollForward` which names no policy, on settings of both the `rollForward` kind and the
+    /// legacy kind (`applyPatches`, `rollForwardOnNoCandidateFx`) anywhere in one file, on an `additionalProbingPaths`
+    /// which is neither a string nor an array, on a framework named twice, and on `includedFrameworks` beside
+    /// `framework` or `frameworks`. A value of a type the host's accessors do not expect is undefined behaviour there.
+    /// `DOTNET_ROLL_FORWARD` (the third argument; empty for unset) is read for each framework reference, and fails
+    /// the file where it names no policy. Each case is checked against every real host.
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"framework\": NETCORE", "", "Properties")>]
+    [<TestCase("\"rollForward\": \"latestMAJOR\", \"framework\": NETCORE", "", "Properties")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\\u0000 is cut short\", \"framework\": NETCORE", "", "Properties")>]
+    [<TestCase("\"additionalProbingPaths\": \"/nowhere\", \"rollForward\": \"LatestMajor\", \"framework\": NETCORE",
+               "",
+               "Properties")>]
+    [<TestCase("\"additionalProbingPaths\": [\"/a\", \"/b\"], \"rollForward\": \"LatestMajor\", \"framework\": NETCORE",
+               "",
+               "Properties")>]
+    [<TestCase("\"applyPatches\": true, \"rollForwardOnNoCandidateFx\": 2, \"framework\": NETCORE", "", "Properties")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"framework\": { \"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\", \"rollForward\": \"LatestMajor\" }",
+               "",
+               "Properties")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"framework\": { \"name\": \"Microsoft.NETCore.App\", \"version\": \"not a version\" }",
+               "",
+               "Properties")>]
+    [<TestCase("\"framework\": NETCORE", "LatestMajor", "Properties")>]
+    [<TestCase("\"includedFrameworks\": [NETCORE]", "Sideways", "Properties")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"framework\": NETCORE, \"frameworks\": []", "", "Properties")>]
+    [<TestCase("\"tfm\": \"net8.0\"", "", "Properties")>]
+    [<TestCase("\"rollForward\": \"Sideways\", \"framework\": NETCORE", "", "HostWouldReject")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"applyPatches\": true, \"framework\": NETCORE", "", "HostWouldReject")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"rollForwardOnNoCandidateFx\": 2, \"framework\": NETCORE",
+               "",
+               "HostWouldReject")>]
+    [<TestCase("\"applyPatches\": true, \"framework\": { \"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\", \"rollForward\": \"LatestMajor\" }",
+               "",
+               "HostWouldReject")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"framework\": { \"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\", \"rollForward\": \"Sideways\" }",
+               "",
+               "HostWouldReject")>]
+    [<TestCase("\"additionalProbingPaths\": 1, \"rollForward\": \"LatestMajor\", \"framework\": NETCORE",
+               "",
+               "HostWouldReject")>]
+    [<TestCase("\"additionalProbingPaths\": null, \"rollForward\": \"LatestMajor\", \"framework\": NETCORE",
+               "",
+               "HostWouldReject")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"framework\": NETCORE, \"frameworks\": [NETCORE]",
+               "",
+               "HostWouldReject")>]
+    [<TestCase("\"framework\": NETCORE, \"includedFrameworks\": []", "", "HostWouldReject")>]
+    [<TestCase("\"framework\": NETCORE", "Sideways", "HostWouldReject")>]
+    [<TestCase("\"includedFrameworks\": [{ \"name\": \"A\", \"version\": \"1.0.0\" }, { \"name\": \"A\", \"version\": \"2.0.0\" }]",
+               "",
+               "HostWouldReject")>]
+    [<TestCase("\"includedFrameworks\": [{ \"version\": \"1.0.0\" }]", "", "HostWouldReject")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"frameworks\": [{ \"version\": \"8.0.0\" }]", "", "HostWouldReject")>]
+    // The first failure in hostfxr's order decides, even where something after it would be undefined.
+    [<TestCase("\"additionalProbingPaths\": 1, \"rollForward\": 1", "", "HostWouldReject")>]
+    [<TestCase("\"rollForward\": \"Sideways\", \"tfm\": 8", "", "HostWouldReject")>]
+    [<TestCase("\"rollForward\": 1, \"framework\": NETCORE", "", "NotReproducible")>]
+    [<TestCase("\"applyPatches\": \"yes\", \"framework\": NETCORE", "", "NotReproducible")>]
+    [<TestCase("\"rollForwardOnNoCandidateFx\": \"1\", \"framework\": NETCORE", "", "NotReproducible")>]
+    [<TestCase("\"rollForwardOnNoCandidateFx\": 4294967296, \"framework\": NETCORE", "", "NotReproducible")>]
+    [<TestCase("\"tfm\": 8", "", "NotReproducible")>]
+    [<TestCase("\"framework\": \"Microsoft.NETCore.App\"", "", "NotReproducible")>]
+    [<TestCase("\"frameworks\": {}", "", "NotReproducible")>]
+    [<TestCase("\"additionalProbingPaths\": [\"/a\", 1]", "", "NotReproducible")>]
+    [<TestCase("\"framework\": { \"name\": 1, \"version\": \"8.0.0\" }", "", "NotReproducible")>]
+    let ``the host reads the file only where the rest of runtimeOptions allows``
+        (members : string, rollForward : string, expected : string)
+        =
+        let file = withOptions (members.Replace ("NETCORE", netCore))
+        let rollForward = if rollForward = "" then null else rollForward
+
+        let ours =
+            ConfigProperties.Parse (file, rollForward, HostPlatform.Unix, pageSize)
+            |> ofResult
+
+        let kind =
+            match ours with
+            | Properties _ -> "Properties"
+            | HostWouldReject _ -> "HostWouldReject"
+            | NotReproducible _ -> "NotReproducible"
+
+        kind |> shouldEqual expected
+
+        // A host whose behaviour is undefined, or differs by generation, may do anything, so it is not launched.
+        if expected <> "NotReproducible" && not (OperatingSystem.IsWindows ()) then
+            let environment =
+                Option.ofObj rollForward
+                |> Option.map (fun v -> "DOTNET_ROLL_FORWARD", v)
+                |> Option.toList
+
+            for host in probeHosts.Force () do
+                let theirs = launchOrExit host.Muxer environment file
+
+                if not (agreesWithHost ours theirs) then
+                    failwith $"hostfxr %s{host.HostFxrVersion} gave %A{theirs} and Parse %A{ours}"
+
+    /// hostfxr 7 to 9 read a framework reference's `name` and `version` only if they are there, and refuse an empty
+    /// name in an array; from 10 they refuse a reference missing either, and take an empty name. Where the two differ,
+    /// the file is not reproduced.
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"framework\": { \"name\": \"Microsoft.NETCore.App\" }")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"framework\": { \"version\": \"8.0.0\" }")>]
+    [<TestCase("\"includedFrameworks\": [{ \"name\": \"A\" }]")>]
+    [<TestCase("\"rollForward\": \"LatestMajor\", \"frameworks\": [{ \"name\": \"\", \"version\": \"8.0.0\" }]")>]
+    let ``what the generations of hostfxr make of a framework reference differently is not reproduced``
+        (members : string)
+        =
+        let file = withOptions members
+
+        match ConfigProperties.Parse (file, null, HostPlatform.Unix, pageSize) |> ofResult with
+        | NotReproducible reason -> reason |> shouldContainText "hostfxr 7 to 9"
+        | other -> failwith $"expected NotReproducible, but got %A{other}"
+
+        if not (OperatingSystem.IsWindows ()) then
+            let refuses =
+                probeHosts.Force ()
+                |> List.map (fun host ->
+                    let major = int (host.HostFxrVersion.Split('.').[0])
+                    major >= 10, launchOrExit host.Muxer [] file = Error invalidConfigFile
+                )
+                |> List.distinct
+
+            // Each generation agrees with itself, and the two disagree.
+            for generation in refuses |> List.map fst |> List.distinct do
+                refuses
+                |> List.filter (fun (g, _) -> g = generation)
+                |> List.length
+                |> shouldEqual 1
+
+            if refuses.Length = 2 then
+                refuses |> List.map snd |> List.distinct |> List.length |> shouldEqual 2
+
+    /// Members of `runtimeOptions` other than `configProperties`, from which the generated documents below are drawn:
+    /// most are fine, so that many documents are launched, and each kind of failure is there.
+    let private genOptionMembers : Gen<string list> =
+        /// A member which is usually absent or fine, and sometimes one of the ways it can be wrong.
+        let optionMember (fine : string list) (wrong : string list) : Gen<string option> =
+            Gen.frequency
+                [
+                    yield 5, Gen.constant None
+                    if not fine.IsEmpty then
+                        yield 5, Gen.elements fine |> Gen.map Some
+                    yield 1, Gen.elements wrong |> Gen.map Some
+                ]
+
+        let reference (extra : string) =
+            "{ \"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\"" + extra + " }"
+
+        let framework (reference : string) = "\"framework\": " + reference
+
+        [
+            optionMember
+                [
+                    "\"rollForward\": \"LatestMajor\""
+                    "\"rollForward\": \"latestmajor\""
+                    "\"rollForward\": \"LatestMajor\\u0000x\""
+                ]
+                [ "\"rollForward\": \"Sideways\"" ; "\"rollForward\": 1" ]
+            optionMember [] [ "\"applyPatches\": true" ; "\"applyPatches\": \"x\"" ]
+            optionMember
+                []
+                [
+                    "\"rollForwardOnNoCandidateFx\": 2"
+                    "\"rollForwardOnNoCandidateFx\": \"2\""
+                ]
+            optionMember
+                [
+                    "\"additionalProbingPaths\": \"/p\""
+                    "\"additionalProbingPaths\": [\"/p\"]"
+                ]
+                [ "\"additionalProbingPaths\": 1" ; "\"additionalProbingPaths\": [\"/p\", 2]" ]
+            optionMember [ "\"tfm\": \"net8.0\"" ] [ "\"tfm\": 8" ]
+            Gen.frequency
+                [
+                    1, Gen.constant None
+                    8, Gen.constant (Some (framework (reference "")))
+                    2,
+                    Gen.elements
+                        [
+                            framework (reference ", \"rollForward\": \"LatestMajor\"")
+                            framework (reference ", \"rollForward\": \"Sideways\"")
+                            framework (reference ", \"applyPatches\": false")
+                            framework "{ \"name\": \"Microsoft.NETCore.App\" }"
+                            framework "\"Microsoft.NETCore.App\""
+                        ]
+                    |> Gen.map Some
+                ]
+            optionMember
+                [ "\"frameworks\": []" ]
+                [
+                    "\"frameworks\": [" + reference "" + "]"
+                    "\"frameworks\": [{ \"name\": \"\", \"version\": \"8.0.0\" }]"
+                    "\"frameworks\": {}"
+                ]
+            optionMember
+                []
+                [
+                    "\"includedFrameworks\": []"
+                    "\"includedFrameworks\": [{ \"name\": \"A\", \"version\": \"1.0.0\" }]"
+                    "\"includedFrameworks\": [{ \"name\": \"A\" }]"
+                ]
+        ]
+        |> Gen.sequenceToList
+        |> Gen.map (List.choose id)
+        |> Gen.bind Gen.shuffle
+        |> Gen.map List.ofArray
+
+    /// Over generated `runtimeOptions`, and with `DOTNET_ROLL_FORWARD` unset, valid or not, every real host either
+    /// refuses the file exactly where `Parse` says it does, or puts in the property bag what `Parse` says.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts refuse a file exactly where Parse says they do`` () =
+        let hosts = probeHosts.Force ()
+
+        let cases =
+            Gen.zip
+                genOptionMembers
+                (Gen.frequency
+                    [
+                        6, Gen.constant None
+                        1, Gen.constant (Some "LatestMajor")
+                        1, Gen.constant (Some "latestMAJOR")
+                        1, Gen.constant (Some "Sideways")
+                    ])
+            // A fixed seed, so that the guards below hold or fail the same way each run.
+            |> Gen.sampleWithSeed (Rnd (20261221UL, 0x9E3779B97F4A7C15UL)) 20 60
+
+        let outcomes =
+            cases
+            |> Array.Parallel.map (fun (members, rollForward) ->
+                let file = withOptions (String.Join (", ", members))
+
+                let ours =
+                    ConfigProperties.Parse (file, Option.toObj rollForward, HostPlatform.Unix, pageSize)
+                    |> ofResult
+
+                let environment =
+                    rollForward |> Option.map (fun v -> "DOTNET_ROLL_FORWARD", v) |> Option.toList
+
+                // Any outcome agrees with NotReproducible, so a host is launched only where it can disagree.
+                let hosts =
+                    match ours with
+                    | NotReproducible _ -> []
+                    | _ -> hosts
+
+                for host in hosts do
+                    let theirs = launchOrExit host.Muxer environment file
+
+                    if not (agreesWithHost ours theirs) then
+                        failwith
+                            $"for the document\n%s{Text.Encoding.UTF8.GetString file}\nwith DOTNET_ROLL_FORWARD %A{rollForward}, hostfxr %s{host.HostFxrVersion} gave %A{theirs} and Parse %A{ours}"
+
+                ours
+            )
+
+        // Guard against a generator from which nothing can be learned: some of each kind of answer.
+        let count predicate =
+            outcomes |> Seq.filter predicate |> Seq.length
+
+        count (
+            function
+            | Properties p -> not p.IsEmpty
+            | _ -> false
+        )
+        |> shouldBeGreaterThan 10
+
+        count (
+            function
+            | HostWouldReject _ -> true
+            | _ -> false
+        )
+        |> shouldBeGreaterThan 5
