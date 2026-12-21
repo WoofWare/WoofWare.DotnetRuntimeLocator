@@ -1592,6 +1592,21 @@ module TestResolveFrameworks =
 
         ours |> shouldEqual expected
 
+    /// The DLL need not exist for `SelectForDll`, and nor need what a symbolic link to it leads to: then the
+    /// runtimeconfig is the one beside the path given, named after it.
+    [<Test>]
+    let ``SelectForDll reads the runtimeconfig beside a link to nothing`` () =
+        use dir = new TempDir ()
+        let link = Path.Combine (dir.Path, "alias.dll")
+
+        File.CreateSymbolicLink (link, Path.Combine (dir.Path, "missing.dll"))
+        |> ignore<FileSystemInfo>
+
+        File.WriteAllText (Path.Combine (dir.Path, "alias.runtimeconfig.json"), netCoreReference)
+
+        withHostEnv None None (fun () -> selectOurs realMuxer link)
+        |> shouldContainText netCore
+
     /// As hostfxr does, `SelectForDll` follows a symbolic link to the DLL, and reads the runtimeconfig files beside
     /// the file it leads to, named after that file.
     [<Test>]
@@ -1619,11 +1634,55 @@ module TestResolveFrameworks =
         let dirs =
             withHostEnv None None (fun () -> DotnetRuntime.SelectForDll (link, root.Muxer))
 
+        // The application's directory is the one the link leads to, which hostfxr makes its base directory.
+        canonical dirs.[0]
+        |> shouldEqual (canonical (Path.GetDirectoryName root.AppDll))
+
         dirs
         |> Seq.skip 1
         |> Seq.map (fun dir -> Path.GetFileName (canonical dir))
         |> List.ofSeq
         |> shouldEqual [ "9.0.1" ]
+
+    /// hostfxr reads a framework's runtimeconfig.dev.json too, even where it has no runtimeconfig.json, and one which
+    /// names frameworks is not modelled.
+    [<Test>]
+    let ``a framework's runtimeconfig.dev.json which affects resolution is refused`` () =
+        use root = new FakeRoot ()
+
+        let installed =
+            [
+                {
+                    Name = "Contoso.App"
+                    Version = "9.0.1"
+                    Config = FrameworkConfig.Absent
+                }
+                {
+                    Name = netCore
+                    Version = "9.0.1"
+                    Config = FrameworkConfig.Present (None, [])
+                }
+            ]
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Contoso.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw installed (Text.Encoding.UTF8.GetBytes config)
+
+        File.WriteAllText (
+            Path.Combine (
+                Path.GetDirectoryName root.Muxer,
+                "shared",
+                "Contoso.App",
+                "9.0.1",
+                "Contoso.App.runtimeconfig.dev.json"
+            ),
+            """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+        )
+
+        resolveOurs root.Muxer root.AppDll None None
+        |> outcomeOf
+        |> shouldEqual (Choice2Of2 typeof<NotSupportedException>)
 
     /// `SelectForDll` reads the runtimeconfig.dev.json too, as `ResolveFrameworksForDll` does.
     [<Test>]

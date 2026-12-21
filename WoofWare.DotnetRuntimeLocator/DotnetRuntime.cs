@@ -415,7 +415,7 @@ public static partial class DotnetRuntime
     ///         it leads to is read together with any runtimeconfig.dev.json there. Property names are case-sensitive, the
     ///         first of two equal names counts, comments are allowed, and a runtimeconfig which hostfxr refuses is
     ///         refused. The settings which <see cref="ResolveFrameworksForDll" /> refuses as not modelled are refused
-    ///         here too. Unlike there, the DLL itself need not exist. A runtimeconfig which names no framework with <c>framework</c> or <c>frameworks</c> (a
+    ///         here too. Unlike there, the DLL itself need not exist. The first folder in the answer is the application's directory: the one the DLL's link leads into, which hostfxr makes the application's base directory, or the directory of the path given where there is no DLL there. A runtimeconfig which names no framework with <c>framework</c> or <c>frameworks</c> (a
     ///         self-contained application's, say, or one whose <c>runtimeOptions</c> is null) selects no framework.
     ///     </para>
     ///     <para>
@@ -450,21 +450,18 @@ public static partial class DotnetRuntime
             throw new ArgumentException(
                 $"SelectForDll requires the input DLL to have the extension '.dll'; provided: {dllPath}");
 
-        var dll = new FileInfo(dllPath);
-        var dllParentDir = dll.Directory ?? throw new ArgumentException($"dll path {dllPath} had no parent");
-
-        var references = ReadApplicationConfig(dllPath, nameof(SelectForDll), false).Config.References;
+        var (appDirectory, _, config) = ReadApplicationConfig(dllPath, nameof(SelectForDll), false);
 
         var availableRuntimes = dotnet == null
             ? DotnetEnvironmentInfo.Get()
             : DotnetEnvironmentInfo.GetSpecific(new FileInfo(dotnet));
 
-        var runtimes = SelectRuntime(references, availableRuntimes);
+        var runtimes = SelectRuntime(config.References, availableRuntimes);
 
         return runtimes.SelectMany(runtime => runtime.Value.Visit(framework => new[] { $"{framework.Path}/{framework.Version}" },
             sdk => [sdk.Path],
             () => []
-        )).Prepend(dllParentDir.FullName).ToList();
+        )).Prepend(appDirectory).ToList();
     }
 
     private record RuntimeOnDisk(
