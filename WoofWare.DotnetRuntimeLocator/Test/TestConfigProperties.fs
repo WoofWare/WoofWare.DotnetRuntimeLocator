@@ -232,6 +232,18 @@ module TestConfigProperties =
         notReproducible (document "{ \"K\": \"one\", \"K\\u0000y\": \"two\" }")
         |> ignore<string>
 
+    /// From .NET 11 the runtime reads `APP_PATHS` back from its binder, which normalises it.
+    [<Test>]
+    let ``APP_PATHS is not reproduced, though other spellings of it are ordinary properties`` () =
+        notReproducible (document """{ "APP_PATHS": "/tmp:/bin:" }""")
+        |> shouldContainText "APP_PATHS"
+
+        notReproducible (document "{ \"APP_PATHS\\u0000x\": \"/tmp\" }")
+        |> ignore<string>
+
+        readOk (document """{ "app_paths": "a", "APP_PATHS_": "b" }""")
+        |> shouldEqual (Map.ofList [ "app_paths", "a" ; "APP_PATHS_", "b" ])
+
     // ------------------------------------------------------------------
     // The file around the properties.
     // ------------------------------------------------------------------
@@ -593,6 +605,12 @@ module TestConfigProperties =
                 "HOST_RUNTIME_CONTRACT"
             ]
 
+    /// The real hosts which can run HostPropertyProbe, which targets .NET 8.
+    let private probeHosts : Lazy<OracleHost list> =
+        lazy
+            (oracleHosts.Force ()
+             |> List.filter (fun host -> int (host.HostFxrVersion.Split('.').[0]) >= 8))
+
     /// HostPropertyProbe, which prints its property bag.
     let private probe : string =
         Path.Combine (AppContext.BaseDirectory, "HostPropertyProbe.dll")
@@ -680,7 +698,7 @@ module TestConfigProperties =
     [<Test>]
     [<Platform(Exclude = "Win")>]
     let ``the real hosts put in the property bag what Parse says they do`` () =
-        let hosts = oracleHosts.Force ()
+        let hosts = probeHosts.Force ()
 
         let documents =
             Gen.zip3
@@ -741,7 +759,7 @@ module TestConfigProperties =
         let expected =
             measured |> List.mapi (fun i (_, bag) -> $"M%i{i}", bag) |> Map.ofList
 
-        for host in oracleHosts.Force () do
+        for host in probeHosts.Force () do
             match hostBag host.Muxer file with
             | Some bag -> (host.HostFxrVersion, bag) |> shouldEqual (host.HostFxrVersion, expected)
             | None -> failwith $"hostfxr %s{host.HostFxrVersion} did not launch the probe"
@@ -758,7 +776,7 @@ module TestConfigProperties =
         notReproducible (Text.Encoding.UTF8.GetString file)
         |> shouldContainText "hostfxr 11 keeps the first"
 
-        for host in oracleHosts.Force () do
+        for host in probeHosts.Force () do
             let expected =
                 if host.Reader = HostJsonReader.Net11 then
                     Map.ofList [ "P", "first" ; "K", "1" ]
@@ -767,3 +785,20 @@ module TestConfigProperties =
 
             (host.HostFxrVersion, hostBag host.Muxer file)
             |> shouldEqual (host.HostFxrVersion, Some expected)
+
+    /// The reason `APP_PATHS` is not reproduced.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the .NET 11 runtime normalises APP_PATHS and earlier runtimes do not`` () =
+        let file = utf8 (document """{ "APP_PATHS": "/tmp:/bin:" }""")
+
+        for host in probeHosts.Force () do
+            // Each of these hosts runs the runtime of its own major version.
+            let expected =
+                if host.Reader = HostJsonReader.Net11 then
+                    "/tmp:/bin"
+                else
+                    "/tmp:/bin:"
+
+            (host.HostFxrVersion, hostBag host.Muxer file)
+            |> shouldEqual (host.HostFxrVersion, Some (Map.ofList [ "APP_PATHS", expected ]))

@@ -116,8 +116,9 @@ public static partial class ConfigProperties
     ///         integer outside [<see cref="long.MinValue" />, <see cref="ulong.MaxValue" />]), which it writes out
     ///         with a formatting not modelled here; a property or name which is not UTF-8, which on Windows the host
     ///         refuses as it parses, and elsewhere the runtime decodes in a way not modelled here; a "configProperties"
-    ///         which is not an object, on which the host's behaviour is undefined; and a file which the generations of
-    ///         hostfxr read differently, or which nests deeper than <see cref="HostJson.MaxDepth" />.
+    ///         which is not an object, on which the host's behaviour is undefined; the property <c>APP_PATHS</c>,
+    ///         which from .NET 11 the runtime reads back from its binder, normalised; and a file which the generations
+    ///         of hostfxr read differently, or which nests deeper than <see cref="HostJson.MaxDepth" />.
     ///     </para>
     /// </remarks>
     public static ConfigPropertiesResult Parse(byte[] runtimeConfig)
@@ -207,6 +208,12 @@ public static partial class ConfigProperties
                 return ConfigPropertiesResult.NotReproducible(
                     $"The configProperties name {name} is not UTF-8. {NotUtf8}");
 
+            // From .NET 11 the runtime answers AppContext.GetData("APP_PATHS") from its binder, which normalises the
+            // list: measured, "/tmp:/bin:" comes back as "/tmp:/bin" from .NET 11 and unchanged from .NET 8 to 10.
+            if (text == AppPathsName)
+                return ConfigPropertiesResult.NotReproducible(
+                    $"This runtimeconfig.json sets the property '{AppPathsName}'. From .NET 11 the runtime reads it back from its binder, which normalises the list of paths in a way this library does not model.");
+
             var (first, last, count) = occurrences[name];
 
             var (value, failure) = BagValue(first, text);
@@ -227,6 +234,9 @@ public static partial class ConfigProperties
 
         return ConfigPropertiesResult.Properties(new ReadOnlyDictionary<string, string>(properties));
     }
+
+    /// <summary>The property the runtime's binder reads as the application's paths.</summary>
+    private const string AppPathsName = "APP_PATHS";
 
     private const string NotUtf8 =
         "On Windows the host refuses such a file; elsewhere it hands the bytes to the runtime, which decodes them in a way this library does not model.";

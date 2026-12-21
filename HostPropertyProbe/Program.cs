@@ -13,7 +13,8 @@ namespace HostPropertyProbe;
 /// </summary>
 /// <remarks>
 ///     <c>AppContext</c> has no public way to list its properties, so this reads the store
-///     <c>AppContext.Setup</c> fills from the host. Each property is a line of two fields separated by a space, the
+///     <c>AppContext.Setup</c> fills from the host, having first asked <c>AppContext.GetData</c> for the properties
+///     the runtime keeps out of it. Each property is a line of two fields separated by a space, the
 ///     name and the value, each written as its UTF-16 code units in hex, so that no character, a lone surrogate
 ///     included, can be lost or confused on the way out.
 /// </remarks>
@@ -21,6 +22,10 @@ internal static class Program
 {
     private static int Main()
     {
+        // From .NET 11, the runtime keeps these out of the store, and fetches them when they are first asked for,
+        // which puts them in it.
+        foreach (var name in KnownHostProperties) AppContext.GetData(name);
+
         var field = typeof(AppContext).GetField("s_dataStore", BindingFlags.NonPublic | BindingFlags.Static)
                     ?? throw new InvalidOperationException("AppContext has no s_dataStore field on this runtime");
         var store = (Dictionary<string, object?>?)field.GetValue(null)
@@ -37,6 +42,12 @@ internal static class Program
         Console.Out.Write(output.ToString());
         return 0;
     }
+
+    /// <summary>CoreLib's <c>AppContext.IsKnownHostProperty</c>.</summary>
+    private static readonly string[] KnownHostProperties =
+    [
+        "TRUSTED_PLATFORM_ASSEMBLIES", "NATIVE_DLL_SEARCH_DIRECTORIES", "PLATFORM_RESOURCE_ROOTS", "APP_PATHS"
+    ];
 
     private static string Hex(string s) =>
         s.Length == 0 ? "-" : string.Concat(s.Select(c => ((int)c).ToString("X4")));
