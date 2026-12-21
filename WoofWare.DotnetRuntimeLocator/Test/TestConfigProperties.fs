@@ -40,7 +40,7 @@ module TestConfigProperties =
         )
 
     let private readAs (platform : HostPlatform) (file : byte[]) : Read =
-        ConfigProperties.Parse (file, null, platform, pageSize) |> ofResult
+        ConfigProperties.Parse (file, null, null, platform, pageSize) |> ofResult
 
     /// What both platforms make of `file`, which must agree.
     let private read (file : byte[]) : Read =
@@ -393,6 +393,118 @@ module TestConfigProperties =
         rejected (document file) |> shouldContainText "APP_PATHS"
 
     // ------------------------------------------------------------------
+    // The runtimeconfig.dev.json, which the host reads first.
+    // ------------------------------------------------------------------
+
+    /// What both platforms make of this runtimeconfig.json and runtimeconfig.dev.json (each None where there is none),
+    /// which must agree.
+    let private readPair (main : string option) (dev : string option) : Read =
+        let bytes = Option.map utf8 >> Option.toObj
+
+        let readOn platform =
+            ConfigProperties.Parse (bytes main, bytes dev, null, platform, pageSize)
+            |> ofResult
+
+        let unix = readOn HostPlatform.Unix
+        readOn HostPlatform.Windows |> shouldEqual unix
+        unix
+
+    /// A runtimeconfig.dev.json with this `configProperties` body and nothing else.
+    let private devDocument (configProperties : string) : string =
+        $$"""{ "runtimeOptions": { "configProperties": {{configProperties}} } }"""
+
+    [<Test>]
+    let ``the runtimeconfig.dev.json's properties and the runtimeconfig.json's are one property bag`` () =
+        readPair
+            (Some (document """{ "M": "main", "S": "same" }"""))
+            (Some (devDocument """{ "D": "dev", "S": "same" }"""))
+        |> shouldEqual (Properties (Map.ofList [ "D", "dev" ; "M", "main" ; "S", "same" ]))
+
+    /// hostfxr 11 keeps the first of a name, so the runtimeconfig.dev.json's; hostfxr 7 to 10 the last.
+    [<Test>]
+    let ``where the two files set a property differently, which one stands depends on hostfxr`` () =
+        match readPair (Some (document """{ "S": "main" }""")) (Some (devDocument """{ "S": "dev" }""")) with
+        | NotReproducible reason -> reason |> shouldContainText "runtimeconfig.dev.json's"
+        | other -> failwith $"expected NotReproducible, but got %A{other}"
+
+    [<Test>]
+    let ``a runtimeconfig.dev.json alone supplies properties`` () =
+        readPair None (Some (devDocument """{ "D": "dev" }"""))
+        |> shouldEqual (Properties (Map.ofList [ "D", "dev" ]))
+
+        readPair None None |> shouldEqual (Properties Map.empty)
+
+    /// `ensure_parsed` ignores the result of `ensure_dev_config_parsed`.
+    [<TestCase("}{ not json")>]
+    [<TestCase("{}")>]
+    [<TestCase("""{ "runtimeOptions": [] }""")>]
+    [<TestCase("""{ "runtimeOptions": null }""")>]
+    [<TestCase("""{ "runtimeOptions": { "configProperties": { "D": "dev" } } } trailing""")>]
+    let ``a runtimeconfig.dev.json which the host cannot use is ignored`` (dev : string) =
+        let expected =
+            if dev.EndsWith "trailing" then
+                Map.ofList [ "D", "dev" ; "P", "v" ]
+            else
+                Map.ofList [ "P", "v" ]
+
+        readPair (Some (single "\"v\"")) (Some dev) |> shouldEqual (Properties expected)
+
+    /// `parse_opts` reads `configProperties` first, and hostfxr keeps what it read of a runtimeconfig.dev.json which
+    /// fails afterwards.
+    [<Test>]
+    let ``a runtimeconfig.dev.json the host refuses keeps the properties it read first`` () =
+        readPair
+            (Some (single "\"v\""))
+            (Some """{ "runtimeOptions": { "configProperties": { "D": "dev" }, "rollForward": "Sideways" } }""")
+        |> shouldEqual (Properties (Map.ofList [ "D", "dev" ; "P", "v" ]))
+
+    [<Test>]
+    let ``the runtimeconfig.dev.json's properties are checked like the runtimeconfig.json's`` () =
+        match readPair (Some (single "\"v\"")) (Some (devDocument """{ "D": 1.5 }""")) with
+        | NotReproducible reason -> reason |> shouldContainText "'D'"
+        | other -> failwith $"expected NotReproducible, but got %A{other}"
+
+        // A value which is not reproduced is still a property, so the name is still the host's.
+        for value in [ "\"/forged\"" ; "[]" ; "1.5" ] do
+            match
+                readPair (Some (single "\"v\"")) (Some (devDocument $"{{ \"APP_CONTEXT_BASE_DIRECTORY\": %s{value} }}"))
+            with
+            | HostWouldReject reason -> reason |> shouldContainText "APP_CONTEXT_BASE_DIRECTORY"
+            | other -> failwith $"expected HostWouldReject for %s{value}, but got %A{other}"
+
+    [<Test>]
+    let ``the APP_PATHS pair split across the two files is refused`` () =
+        let switch = $"{{ \"%s{setAppPaths}\": \"true\" }}"
+        let paths = """{ "APP_PATHS": "/a" }"""
+
+        for main, dev in [ switch, paths ; paths, switch ] do
+            match readPair (Some (document main)) (Some (devDocument dev)) with
+            | HostWouldReject reason -> reason |> shouldContainText "APP_PATHS"
+            | other -> failwith $"expected HostWouldReject, but got %A{other}"
+
+    [<Test>]
+    let ``a runtimeconfig.json the host cannot parse is refused, unless the runtimeconfig.dev.json is undefined`` () =
+        match readPair (Some "}{") (Some (devDocument """{ "D": "dev" }""")) with
+        | HostWouldReject _ -> ()
+        | other -> failwith $"expected HostWouldReject, but got %A{other}"
+
+        match readPair (Some "}{") (Some """{ "runtimeOptions": { "rollForward": 1 } }""") with
+        | NotReproducible _ -> ()
+        | other -> failwith $"expected NotReproducible, but got %A{other}"
+
+    [<Test>]
+    let ``a runtimeconfig.dev.json which the host may or may not read is not reproduced`` () =
+        // Unfinished at what may be a page boundary for some host: see HostJson.
+        let dev = Array.append (Array.create 4095 (byte ' ')) (utf8 "{")
+
+        match
+            ConfigProperties.Parse (utf8 (single "\"v\""), dev, null, HostPlatform.Unix, pageSize)
+            |> ofResult
+        with
+        | NotReproducible reason -> reason |> shouldContainText "runtimeconfig.dev.json"
+        | other -> failwith $"expected NotReproducible, but got %A{other}"
+
+    // ------------------------------------------------------------------
     // The file around the properties.
     // ------------------------------------------------------------------
 
@@ -732,7 +844,9 @@ module TestConfigProperties =
 
         let expected = readAs HostJson.CurrentPlatform file
 
-        ConfigProperties.Parse (file, null) |> ofResult |> shouldEqual expected
+        ConfigProperties.Parse (file, DevRuntimeConfig.Absent, null)
+        |> ofResult
+        |> shouldEqual expected
 
     // ------------------------------------------------------------------
     // The real hosts.
@@ -785,10 +899,20 @@ module TestConfigProperties =
 
     /// What the real host `muxer` does with an application with this runtimeconfig.json, launched with these
     /// environment variables and none of the host's own: what the probe found, or the code the host exited with.
-    let private launchOrExit
+    let rec private launchOrExit
         (muxer : string)
         (environment : (string * string) list)
         (file : byte[])
+        : Result<Launched, int>
+        =
+        launchWithDevOrExit muxer environment file None
+
+    /// `launchOrExit`, with this runtimeconfig.dev.json beside the runtimeconfig.json, if there is one.
+    and private launchWithDevOrExit
+        (muxer : string)
+        (environment : (string * string) list)
+        (file : byte[])
+        (dev : byte[] option)
         : Result<Launched, int>
         =
         let dir =
@@ -800,6 +924,10 @@ module TestConfigProperties =
             let app = Path.Combine (dir, "app.dll")
             File.Copy (probe, app)
             File.WriteAllBytes (Path.Combine (dir, "app.runtimeconfig.json"), file)
+
+            match dev with
+            | Some dev -> File.WriteAllBytes (Path.Combine (dir, "app.runtimeconfig.dev.json"), dev)
+            | None -> ()
 
             let psi = ProcessStartInfo (muxer, [ "exec" ; app ])
             psi.RedirectStandardOutput <- true
@@ -1042,7 +1170,10 @@ module TestConfigProperties =
 
             p = bag
         | Properties _, Error code -> code <> invalidConfigFile && code <> duplicateProperty
-        | HostWouldReject _, Error code -> code = invalidConfigFile || code = duplicateProperty
+        // hostpolicy looks for a duplicate property only once hostfxr has found the frameworks and loaded it, so a
+        // host which fails before then (not finding a framework, say) exits with something else.
+        | HostWouldReject reason, Error code when reason.Contains "LibHostDuplicateProperty" -> true
+        | HostWouldReject _, Error code -> code = invalidConfigFile
         | HostWouldReject _, Ok _ -> false
         | NotReproducible _, _ -> true
 
@@ -1127,7 +1258,7 @@ module TestConfigProperties =
         let rollForward = if rollForward = "" then null else rollForward
 
         let ours =
-            ConfigProperties.Parse (file, rollForward, HostPlatform.Unix, pageSize)
+            ConfigProperties.Parse (file, null, rollForward, HostPlatform.Unix, pageSize)
             |> ofResult
 
         let kind =
@@ -1151,6 +1282,69 @@ module TestConfigProperties =
                 if not (agreesWithHost ours theirs) then
                     failwith $"hostfxr %s{host.HostFxrVersion} gave %A{theirs} and Parse %A{ours}"
 
+    /// A runtimeconfig.dev.json with these members of `runtimeOptions`, and a property `D`.
+    let private devWithOptions (members : string) : byte[] =
+        let comma = if members = "" then "" else ", "
+        utf8 $"""{{ "runtimeOptions": {{ "configProperties": {{ "D": "dev" }}%s{comma}%s{members} }} }}"""
+
+    /// hostfxr reads the runtimeconfig.dev.json and then the runtimeconfig.json into one `runtime_config_t`, so what
+    /// the first sets counts in reading the second: `mark_specified_setting`, the frameworks read (a `frameworks` may
+    /// not name one again, though a lone `framework` may), and whether there was a `framework` or `frameworks`
+    /// before an `includedFrameworks`. This holds even of a runtimeconfig.dev.json which itself fails. Each case is
+    /// checked against every real host.
+    [<TestCase("\"rollForward\": \"Major\"", "\"applyPatches\": true, \"framework\": NETCORE", "HostWouldReject")>]
+    [<TestCase("\"applyPatches\": true", "\"rollForward\": \"LatestMajor\", \"framework\": NETCORE", "HostWouldReject")>]
+    [<TestCase("\"rollForward\": \"Major\", \"applyPatches\": true",
+               "\"applyPatches\": true, \"framework\": NETCORE",
+               "HostWouldReject")>]
+    [<TestCase("\"rollForward\": \"Major\", \"applyPatches\": true",
+               "\"rollForward\": \"LatestMajor\", \"framework\": NETCORE",
+               "Properties")>]
+    [<TestCase("\"rollForward\": \"Sideways\"", "\"applyPatches\": true, \"framework\": NETCORE", "Properties")>]
+    [<TestCase("\"frameworks\": [NETCORE]",
+               "\"rollForward\": \"LatestMajor\", \"frameworks\": [NETCORE]",
+               "HostWouldReject")>]
+    [<TestCase("\"frameworks\": [NETCORE]", "\"rollForward\": \"LatestMajor\", \"framework\": NETCORE", "Properties")>]
+    [<TestCase("\"framework\": NETCORE", "\"rollForward\": \"LatestMajor\", \"framework\": NETCORE", "Properties")>]
+    [<TestCase("\"framework\": NETCORE", "\"includedFrameworks\": []", "HostWouldReject")>]
+    [<TestCase("\"frameworks\": []", "\"includedFrameworks\": []", "HostWouldReject")>]
+    [<TestCase("\"framework\": { \"name\": \"Microsoft.NETCore.App\", \"version\": \"8.0.0\", \"rollForward\": \"Sideways\" }",
+               "\"includedFrameworks\": []",
+               "HostWouldReject")>]
+    [<TestCase("\"includedFrameworks\": [{ \"name\": \"A\", \"version\": \"1.0.0\" }]",
+               "\"includedFrameworks\": [{ \"name\": \"A\", \"version\": \"2.0.0\" }]",
+               "HostWouldReject")>]
+    [<TestCase("\"includedFrameworks\": [{ \"name\": \"A\", \"version\": \"1.0.0\" }]",
+               "\"includedFrameworks\": [{ \"name\": \"B\", \"version\": \"2.0.0\" }]",
+               "Properties")>]
+    [<TestCase("\"tfm\": \"net8.0\"", "\"rollForward\": \"LatestMajor\", \"framework\": NETCORE", "Properties")>]
+    [<TestCase("\"rollForward\": 1", "\"rollForward\": \"LatestMajor\", \"framework\": NETCORE", "NotReproducible")>]
+    [<TestCase("\"framework\": { \"name\": \"Microsoft.NETCore.App\" }",
+               "\"rollForward\": \"LatestMajor\", \"framework\": NETCORE",
+               "NotReproducible")>]
+    let ``what the runtimeconfig.dev.json sets counts in reading the runtimeconfig.json``
+        (devMembers : string, mainMembers : string, expected : string)
+        =
+        let dev = devWithOptions (devMembers.Replace ("NETCORE", netCore))
+        let main = withOptions (mainMembers.Replace ("NETCORE", netCore))
+
+        let ours =
+            ConfigProperties.Parse (main, dev, null, HostPlatform.Unix, pageSize)
+            |> ofResult
+
+        match ours, expected with
+        | Properties p, "Properties" -> p |> shouldEqual (Map.ofList [ "D", "dev" ; "P", "v" ])
+        | HostWouldReject _, "HostWouldReject"
+        | NotReproducible _, "NotReproducible" -> ()
+        | other, _ -> failwith $"expected %s{expected}, but got %A{other}"
+
+        if expected <> "NotReproducible" && not (OperatingSystem.IsWindows ()) then
+            for host in probeHosts.Force () do
+                let theirs = launchWithDevOrExit host.Muxer [] main (Some dev)
+
+                if not (agreesWithHost ours theirs) then
+                    failwith $"hostfxr %s{host.HostFxrVersion} gave %A{theirs} and Parse %A{ours}"
+
     /// hostfxr 7 to 9 read a framework reference's `name` and `version` only if they are there, and refuse an empty
     /// name in an array; from 10 they refuse a reference missing either, and take an empty name. Where the two differ,
     /// the file is not reproduced.
@@ -1163,7 +1357,10 @@ module TestConfigProperties =
         =
         let file = withOptions members
 
-        match ConfigProperties.Parse (file, null, HostPlatform.Unix, pageSize) |> ofResult with
+        match
+            ConfigProperties.Parse (file, null, null, HostPlatform.Unix, pageSize)
+            |> ofResult
+        with
         | NotReproducible reason -> reason |> shouldContainText "hostfxr 7 to 9"
         | other -> failwith $"expected NotReproducible, but got %A{other}"
 
@@ -1287,7 +1484,7 @@ module TestConfigProperties =
                 let file = withOptions (String.Join (", ", members))
 
                 let ours =
-                    ConfigProperties.Parse (file, Option.toObj rollForward, HostPlatform.Unix, pageSize)
+                    ConfigProperties.Parse (file, null, Option.toObj rollForward, HostPlatform.Unix, pageSize)
                     |> ofResult
 
                 let environment =
@@ -1363,7 +1560,10 @@ module TestConfigProperties =
             let file = utf8 (document body)
 
             let ours =
-                match ConfigProperties.Parse (file, null, HostPlatform.Unix, pageSize) |> ofResult with
+                match
+                    ConfigProperties.Parse (file, null, null, HostPlatform.Unix, pageSize)
+                    |> ofResult
+                with
                 | HostWouldReject _ -> true
                 | _ -> false
 
@@ -1453,6 +1653,90 @@ module TestConfigProperties =
             | _ -> false
         )
         |> shouldBeGreaterThan 5
+
+        count (
+            function
+            | HostWouldReject _ -> true
+            | _ -> false
+        )
+        |> shouldBeGreaterThan 10
+
+    /// Over generated runtimeconfig.dev.json and runtimeconfig.json pairs, each with generated `runtimeOptions` and
+    /// properties which sometimes share names, every real host refuses the application exactly where `Parse` says it
+    /// does, or puts in the property bag what `Parse` says.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts read a runtimeconfig.dev.json and a runtimeconfig.json as Parse says they do`` () =
+        let hosts = probeHosts.Force ()
+
+        // Mostly names of their own, so that many pairs are read; sometimes a name both set, alike or not, or the
+        // host's own.
+        let genProperties : Gen<string> =
+            Gen.frequency
+                [
+                    8, Gen.elements [ "\"A\": \"a\"" ; "\"B\": 1" ; "\"E\": [true]" ]
+                    2, Gen.constant "\"C\": \"c\""
+                    1, Gen.constant "\"C\": \"other\""
+                    1, Gen.constant "\"FX_DEPS_FILE\": \"x\""
+                ]
+            |> Gen.listOf
+            |> Gen.map (fun members -> "{ " + String.concat ", " members + " }")
+
+        let genFile (frameworkWeight : int) : Gen<byte[]> =
+            Gen.zip3
+                genProperties
+                genOptionMembers
+                (Gen.frequency [ 4, Gen.constant false ; frameworkWeight, Gen.constant true ])
+            |> Gen.map (fun (properties, members, withFramework) ->
+                // Rolling forward, so that every host finds the framework, and reaches hostpolicy.
+                let members =
+                    if withFramework then
+                        "\"rollForward\": \"LatestMajor\"" :: "\"framework\": " + netCore :: members
+                        |> List.distinctBy (fun m -> m.Split(':').[0])
+                    else
+                        members
+
+                let members = "\"configProperties\": " + properties :: members
+                utf8 ("{ \"runtimeOptions\": { " + String.concat ", " members + " } }")
+            )
+
+        let cases =
+            Gen.zip (genFile 1) (genFile 4)
+            // A fixed seed, so that the guards below hold or fail the same way each run.
+            |> Gen.sampleWithSeed (Rnd (20261223UL, 0x9E3779B97F4A7C15UL)) 6 120
+
+        let outcomes =
+            cases
+            |> Array.Parallel.map (fun (dev, main) ->
+                let ours =
+                    ConfigProperties.Parse (main, dev, null, HostPlatform.Unix, pageSize)
+                    |> ofResult
+
+                let hosts =
+                    match ours with
+                    | NotReproducible _ -> []
+                    | _ -> hosts
+
+                for host in hosts do
+                    let theirs = launchWithDevOrExit host.Muxer [] main (Some dev)
+
+                    if not (agreesWithHost ours theirs) then
+                        failwith
+                            $"for the runtimeconfig.dev.json\n%s{Text.Encoding.UTF8.GetString dev}\nand runtimeconfig.json\n%s{Text.Encoding.UTF8.GetString main}\nhostfxr %s{host.HostFxrVersion} gave %A{theirs} and Parse %A{ours}"
+
+                ours
+            )
+
+
+        let count predicate =
+            outcomes |> Seq.filter predicate |> Seq.length
+
+        count (
+            function
+            | Properties p -> p.Count >= 2
+            | _ -> false
+        )
+        |> shouldBeGreaterThan 10
 
         count (
             function

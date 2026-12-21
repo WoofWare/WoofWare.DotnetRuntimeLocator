@@ -1,7 +1,11 @@
 WoofWare.DotnetRuntimeLocator.ConfigProperties inherit obj
-WoofWare.DotnetRuntimeLocator.ConfigProperties.Parse [static method]: (System.Byte [], string) -> WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult
+WoofWare.DotnetRuntimeLocator.ConfigProperties.Parse [static method]: (System.Byte [], WoofWare.DotnetRuntimeLocator.DevRuntimeConfig, string) -> WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult
 WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult inherit obj
 WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult.Visit [method]: (System.Func<System.Collections.Generic.IReadOnlyDictionary<string, string>, 'TRet>, System.Func<string, 'TRet>, System.Func<string, 'TRet>) -> 'TRet
+WoofWare.DotnetRuntimeLocator.DevRuntimeConfig inherit obj
+WoofWare.DotnetRuntimeLocator.DevRuntimeConfig.Absent [static property]: [read-only] WoofWare.DotnetRuntimeLocator.DevRuntimeConfig
+WoofWare.DotnetRuntimeLocator.DevRuntimeConfig.get_Absent [static method]: unit -> WoofWare.DotnetRuntimeLocator.DevRuntimeConfig
+WoofWare.DotnetRuntimeLocator.DevRuntimeConfig.Of [static method]: System.Byte [] -> WoofWare.DotnetRuntimeLocator.DevRuntimeConfig
 WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo inherit obj, implements WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo System.IEquatable
 WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo..ctor [constructor]: (string, string, string)
 WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo.<Clone>$ [method]: unit -> WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo
