@@ -108,8 +108,11 @@ public static partial class ConfigProperties
     ///         the host refuses to launch an application whose runtimeconfig.json sets one.
     ///     </para>
     ///     <para>
-    ///         This is not the whole property bag: the host adds its own properties, and those of a
-    ///         runtimeconfig.dev.json beside the file and of the frameworks the application runs on.
+    ///         This is not the whole property bag: the host adds its own properties, and those of the frameworks the
+    ///         application runs on. Nor is it the last word where a runtimeconfig.dev.json lies beside the file: the
+    ///         host reads that too, and where both set a property, hostfxr 7 to 10 keep this file's value and
+    ///         hostfxr 11 the dev file's. So these values are what <c>AppContext.GetData</c> returns only where no
+    ///         runtimeconfig.dev.json sets the same names.
     ///     </para>
     ///     <para>
     ///         What is not reproduced: a number the host holds as a double (one with a fraction or an exponent, or an
