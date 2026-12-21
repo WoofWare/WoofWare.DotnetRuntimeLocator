@@ -79,7 +79,7 @@ public static partial class DotnetRuntime
     ///     other character must match exactly. Nothing is trimmed, and the numeric form of the enum is not a name.
     /// </summary>
     /// <returns>The named policy, or null when hostfxr would report the value as invalid.</returns>
-    private static RollForward? ParseRollForwardName(string value)
+    internal static RollForward? ParseRollForwardName(string value)
     {
         foreach (var policy in Enum.GetValues<RollForward>())
         {
@@ -107,23 +107,6 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
-    ///     The policy a framework reference ends up with, given the one its runtimeconfig sets (or the default,
-    ///     Minor): hostfxr's runtime_config.cpp lets DOTNET_ROLL_FORWARD override it.
-    /// </summary>
-    /// <exception cref="ArgumentException">DOTNET_ROLL_FORWARD is set to something other than a policy name.</exception>
-    private static RollForward ApplyRollForwardEnv(RollForward fromConfig)
-    {
-        var rollForwardEnvVar = Environment.GetEnvironmentVariable("DOTNET_ROLL_FORWARD");
-
-        // hostfxr's pal::getenv reports an empty variable as unset.
-        if (string.IsNullOrEmpty(rollForwardEnvVar)) return fromConfig;
-
-        return ParseRollForwardName(rollForwardEnvVar) ??
-               throw new ArgumentException(
-                   $"Unable to parse the value of environment variable DOTNET_ROLL_FORWARD, which was: '{rollForwardEnvVar}'. hostfxr accepts exactly the six policy names (Disable, LatestPatch, Minor, LatestMinor, Major, LatestMajor), in any casing but with nothing added, and refuses to launch on anything else.");
-    }
-
-    /// <summary>
     ///     For each framework the runtimeconfig <paramref name="runtimeConfig" /> names, where it is installed in
     ///     <paramref name="env" />. The runtimeconfig is read as <see cref="SelectForDll" /> reads one, with no
     ///     runtimeconfig.dev.json beside it.
@@ -134,7 +117,7 @@ public static partial class DotnetRuntime
         const string path = "<the given runtimeconfig>";
         var config = ParseHostJson(runtimeConfig, path) switch
         {
-            HostJsonFile.Parsed parsed => ParseConfig(parsed.Root, path),
+            HostJsonFile.Parsed parsed => ParseConfig(parsed.Root, path, RollForwardEnvironment.OfThisProcess()),
             HostJsonFile.Invalid invalid => new ConfigForResolution.Invalid(invalid.Reason),
             HostJsonFile.Unknowable unknowable => new ConfigForResolution.Unsupported(unknowable.Reason),
             var other => throw new InvalidOperationException($"unrecognised parse outcome {other}")
@@ -454,7 +437,8 @@ public static partial class DotnetRuntime
     {
         RequireDllExtension(dllPath, nameof(SelectForDll));
 
-        var (appDirectory, _, config) = ReadApplicationConfig(dllPath, nameof(SelectForDll), false);
+        var (appDirectory, _, config) = ReadApplicationConfig(dllPath, nameof(SelectForDll), false,
+            RollForwardEnvironment.OfThisProcess());
 
         // No framework to look for, so no installation to look in.
         if (config.References.Count == 0) return [appDirectory];

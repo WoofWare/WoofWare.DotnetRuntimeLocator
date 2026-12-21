@@ -1281,6 +1281,33 @@ module TestResolveFrameworks =
                TestName = "SelectForDll resolves nothing for a self-contained application")>]
     [<TestCase("", "InvalidDataException", TestName = "SelectForDll refuses an empty runtimeconfig")>]
     [<TestCase("""{"runtimeOptions": null}""", "", TestName = "SelectForDll resolves nothing for a null runtimeOptions")>]
+    // hostfxr refuses these files, so they are invalid, though this library does not model the settings in them.
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "rollForward": "Major", "applyPatches": true, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "InvalidDataException",
+               TestName = "SelectForDll refuses a rollForward beside an applyPatches")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "applyPatches": true, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0", "rollForward": "Major"}}}""",
+               "InvalidDataException",
+               TestName = "SelectForDll refuses an applyPatches beside a reference's rollForward")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0", "rollForward": "Sideways"}}}""",
+               "InvalidDataException",
+               TestName = "SelectForDll refuses a reference's rollForward which names no policy")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor\u0000 and the rest", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "Microsoft.NETCore.App 9.0.1",
+               TestName = "SelectForDll reads a rollForward up to a NUL")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "includedFrameworks": [{"name": "a/b", "version": "1.0.0"}]}}""",
+               "",
+               TestName =
+                   "SelectForDll resolves nothing for a self-contained application whatever its frameworks are named")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "", "version": "8.0.0"}}}""",
+               "NotSupportedException",
+               TestName = "SelectForDll refuses a framework named by the empty string, which hostfxr reads as a path")>]
+    // hostfxr 7 to 9 read these files, and 10 and 11 refuse them, or the other way about.
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App"}}}""",
+               "NotSupportedException",
+               TestName = "SelectForDll refuses a framework reference with no version")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "frameworks": [{"name": "", "version": "8.0.0"}]}}""",
+               "NotSupportedException",
+               TestName = "SelectForDll refuses a framework with an empty name")>]
     // hostfxr's behaviour on these is undefined: it takes the value as a string, or as an object, unchecked.
     [<TestCase("""{"runtimeOptions": {"tfm": null, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
                "NotSupportedException",
@@ -1993,15 +2020,22 @@ module TestResolveFrameworks =
         | Error (:? NotSupportedException) -> ()
         | other -> failwith $"expected NotSupportedException, got %A{other}"
 
-    /// hostfxr reads strings up to a NUL, which this library does not model.
+    /// hostfxr copies a framework's name and version out as C strings, so it reads each up to any NUL.
     [<Test>]
-    let ``a NUL in a framework name is refused`` () =
-        let config =
-            """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App\u0000suffix", "version": "8.0.0"}}}"""
+    let ``a framework's name and version are read up to a NUL`` () =
+        use root = new FakeRoot ()
 
-        match refusal config None with
-        | :? NotSupportedException -> ()
-        | e -> failwith $"expected NotSupportedException, got %O{e}"
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App\u0000suffix", "version": "8.0.0\u0000suffix"}}}"""
+
+        root.PopulateRaw flatMajors (Text.Encoding.UTF8.GetBytes config)
+        let ours = resolveOurs root.Muxer root.AppDll None None
+
+        match ours with
+        | Ok frameworks -> frameworks |> List.map (fun (name, _, _) -> name) |> shouldEqual [ netCore ]
+        | Error e -> failwith $"expected a resolution, got %O{e}"
+
+        assertAgrees (runHost root.Muxer root.AppDll None None) ours
 
     /// Whether hostfxr honours DOTNET_DISABLE_RUNTIME_VERSIONS depends on its version, and the installation is listed
     /// by this process's hostfxr, which need not be the one `dotnet` loads.
