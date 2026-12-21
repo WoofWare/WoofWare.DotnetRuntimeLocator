@@ -471,53 +471,43 @@ public static partial class DotnetRuntime
         if (absentWins && mainOutcome is HostJsonFile.Absent) return new ConfigForResolution.Absent();
 
         // hostfxr ignores the dev file if it cannot read or parse it.
-        HostString? devTfm = null;
+        HostJsonValue.Object? devRoot = null;
         switch (ReadHostJson(devPath))
         {
             case HostJsonFile.Unknowable unknowable:
                 return new ConfigForResolution.Unsupported(unknowable.Reason);
-            case HostJsonFile.Parsed { Root: var devRoot }:
-                if (devRoot.FirstMember("runtimeOptions") is HostJsonValue.Object devOptions)
-                {
+            case HostJsonFile.Parsed { Root: var root }:
+                if (root.FirstMember("runtimeOptions") is HostJsonValue.Object devOptions)
                     foreach (var name in DevResolutionProperties)
                         if (devOptions.FirstMember(name) is not null)
                             return new ConfigForResolution.Unsupported(
                                 $"The runtimeconfig.dev.json at {devPath} sets `{name}`, which affects framework resolution, and this library does not model a runtimeconfig.dev.json.");
-
-                    ConfigForResolution DevUndefined(string what) =>
-                        new ConfigForResolution.Unsupported(
-                            $"The runtimeconfig.dev.json at {devPath} has {what}, with which hostfxr's behaviour is undefined.");
-
-                    // hostfxr ignores the dev file's failure, but keeps what it read before failing; it reads the
-                    // tfm only if it reads on past `additionalProbingPaths`.
-                    var (readsOn, earlyFailure) = ReadOptionsBeforeRollForward(devOptions, DevUndefined);
-                    if (earlyFailure is not null) return earlyFailure;
-                    if (readsOn)
-                    {
-                        ConfigForResolution? failure;
-                        (devTfm, failure) = ReadTfm(devOptions, DevUndefined);
-                        if (failure is not null) return failure;
-                    }
-                }
-
+                devRoot = root;
                 break;
         }
 
-        var config = (mainOutcome ?? ReadLocatedHostJson(mainReal!, path)) switch
+        HostJsonValue.Object? mainRoot = null;
+        switch (mainOutcome ?? ReadLocatedHostJson(mainReal!, path))
         {
-            // hostfxr's runtime_config_t::ensure_parsed: "Not existing is not an error."
-            HostJsonFile.Absent => new ConfigForResolution.Absent(),
-            HostJsonFile.Invalid invalid => new ConfigForResolution.Invalid(invalid.Reason),
-            HostJsonFile.Unknowable unknowable => new ConfigForResolution.Unsupported(unknowable.Reason),
-            HostJsonFile.Parsed parsed => ParseConfig(parsed.Root, path, environment),
-            var other => throw new InvalidOperationException($"unrecognised file outcome {other}")
-        };
+            case HostJsonFile.Absent:
+                // hostfxr's runtime_config_t::ensure_parsed: "Not existing is not an error."
+                break;
+            case HostJsonFile.Invalid invalid:
+                // hostfxr has read the dev file by now, and its behaviour on that may already be undefined.
+                return RuntimeOptionsWalk.DevFileIsDefined(devRoot, environment.RollForward)
+                    ? new ConfigForResolution.Invalid(invalid.Reason)
+                    : new ConfigForResolution.Unsupported(
+                        $"{invalid.Reason.TrimEnd('.')}; but hostfxr's behaviour on {devPath}, which it reads first, is undefined.");
+            case HostJsonFile.Unknowable unknowable:
+                return new ConfigForResolution.Unsupported(unknowable.Reason);
+            case HostJsonFile.Parsed parsed:
+                mainRoot = parsed.Root;
+                break;
+            case var other:
+                throw new InvalidOperationException($"unrecognised file outcome {other}");
+        }
 
-        // hostfxr reads both files into one runtime_config_t, so the dev file's tfm stands unless the
-        // runtimeconfig.json has one of its own.
-        return config is ConfigForResolution.Present { Config: { Tfm: null } present } && devTfm is not null
-            ? new ConfigForResolution.Present(present with { Tfm = devTfm })
-            : config;
+        return ParseConfig(devRoot, mainRoot, path, environment);
     }
 
     /// <summary>
@@ -647,29 +637,27 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
-    ///     hostfxr's <c>runtime_config_t::parse_opts</c> over the runtimeconfig <paramref name="root" />, as far as it
-    ///     concerns framework resolution: what hostfxr reads (see <see cref="RuntimeOptionsWalk" />), and then a refusal
-    ///     of what this library does not model in resolving it.
+    ///     hostfxr's <c>runtime_config_t::ensure_parsed</c> over the runtimeconfig.dev.json <paramref name="devRoot" />
+    ///     and the runtimeconfig at <paramref name="path" />, <paramref name="mainRoot" /> (each null where hostfxr
+    ///     reads none), as far as it concerns framework resolution: what hostfxr reads (see
+    ///     <see cref="RuntimeOptionsWalk" />), and then a refusal of what this library does not model in resolving it.
     /// </summary>
-    private static ConfigForResolution ParseConfig(HostJsonValue.Object root, string path,
-        RollForwardEnvironment environment)
+    private static ConfigForResolution ParseConfig(HostJsonValue.Object? devRoot, HostJsonValue.Object? mainRoot,
+        string path, RollForwardEnvironment environment)
     {
-        if (root.FirstMember("runtimeOptions") is not { } optionsValue)
-            return new ConfigForResolution.Invalid($"The runtimeconfig at {path} has no `runtimeOptions`.");
-
         RuntimeOptions options;
-        switch (RuntimeOptionsWalk.Walk(optionsValue, environment.RollForward))
+        switch (RuntimeOptionsWalk.Walk(devRoot, mainRoot, environment.RollForward))
         {
             case OptionsWalk.Read read:
                 options = read.Options;
                 break;
             case OptionsWalk.Invalid invalid:
-                return new ConfigForResolution.Invalid($"hostfxr refuses the runtimeconfig at {path}. {invalid.Reason}");
+                return new ConfigForResolution.Invalid($"hostfxr refuses the runtimeconfig at {path} (with any runtimeconfig.dev.json beside it). {invalid.Reason}");
             case OptionsWalk.Undefined undefined:
                 return new ConfigForResolution.Unsupported(
-                    $"hostfxr's behaviour on the runtimeconfig at {path} is undefined. {undefined.Reason}");
+                    $"hostfxr's behaviour on the runtimeconfig at {path} (with any runtimeconfig.dev.json beside it) is undefined. {undefined.Reason}");
             case OptionsWalk.Unknowable unknowable:
-                return new ConfigForResolution.Unsupported($"Of the runtimeconfig at {path}: {unknowable.Reason}");
+                return new ConfigForResolution.Unsupported($"Of the runtimeconfig at {path} (with any runtimeconfig.dev.json beside it): {unknowable.Reason}");
             case var other:
                 throw new InvalidOperationException($"unrecognised walk outcome {other}");
         }
@@ -862,48 +850,6 @@ public static partial class DotnetRuntime
         bool IsFrameworkDependent,
         IReadOnlyList<FrameworkReference> References,
         HostString? Tfm);
-
-    /// <summary>
-    ///     What <c>runtime_config_t::parse_opts</c> makes of the options it reads first, <c>configProperties</c> and
-    ///     <c>additionalProbingPaths</c>: whether it reads on past them, or why its behaviour is undefined. It stops,
-    ///     failing, at an <c>additionalProbingPaths</c> which is neither a string nor an array.
-    /// </summary>
-    private static (bool ReadsOn, ConfigForResolution? Failure) ReadOptionsBeforeRollForward(
-        HostJsonValue.Object options,
-        Func<string, ConfigForResolution> undefined)
-    {
-        // hostfxr takes the value as an object without checking.
-        if (options.FirstMember("configProperties") is not null and not HostJsonValue.Object)
-            return (false, undefined("a `configProperties` which is not an object"));
-
-        switch (options.FirstMember("additionalProbingPaths"))
-        {
-            case null:
-            case HostJsonValue.String:
-                return (true, null);
-            case HostJsonValue.Array probeArray:
-                // hostfxr takes each element as a string without checking.
-                return probeArray.Items.Any(p => p is not HostJsonValue.String)
-                    ? (false, undefined("an `additionalProbingPaths` entry which is not a string"))
-                    : (true, null);
-            default:
-                return (false, null);
-        }
-    }
-
-    /// <summary>
-    ///     The <c>tfm</c> of <paramref name="options" />, if it has one, as <c>runtime_config_t::parse_opts</c>
-    ///     takes it with <c>GetString</c>; or why hostfxr's behaviour with it is undefined.
-    /// </summary>
-    private static (HostString? Tfm, ConfigForResolution? Failure) ReadTfm(
-        HostJsonValue.Object options,
-        Func<string, ConfigForResolution> undefined)
-    {
-        if (options.FirstMember("tfm") is not { } tfmValue) return (null, null);
-        if (tfmValue is not HostJsonValue.String { Value: var tfm }) return (null, undefined("a `tfm` which is not a string"));
-        // hostfxr copies the string out as a C string, up to any NUL.
-        return (tfm.TruncatedAtNul(), null);
-    }
 
     /// <summary>
     ///     <paramref name="tfm" />'s code units as hostfxr holds them: UTF-16 on Windows, where every string the

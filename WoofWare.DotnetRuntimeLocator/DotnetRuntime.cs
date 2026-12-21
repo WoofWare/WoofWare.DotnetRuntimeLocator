@@ -117,7 +117,7 @@ public static partial class DotnetRuntime
         const string path = "<the given runtimeconfig>";
         var config = ParseHostJson(runtimeConfig, path) switch
         {
-            HostJsonFile.Parsed parsed => ParseConfig(parsed.Root, path, RollForwardEnvironment.OfThisProcess()),
+            HostJsonFile.Parsed parsed => ParseConfig(null, parsed.Root, path, RollForwardEnvironment.OfThisProcess()),
             HostJsonFile.Invalid invalid => new ConfigForResolution.Invalid(invalid.Reason),
             HostJsonFile.Unknowable unknowable => new ConfigForResolution.Unsupported(unknowable.Reason),
             var other => throw new InvalidOperationException($"unrecognised parse outcome {other}")

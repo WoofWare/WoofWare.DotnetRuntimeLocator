@@ -81,16 +81,49 @@ public sealed class ConfigPropertiesResult
 }
 
 /// <summary>
+///     The runtimeconfig.dev.json beside an application's runtimeconfig.json, which the .NET host reads first: either
+///     there is none the host can read, or it has these contents.
+/// </summary>
+public sealed class DevRuntimeConfig
+{
+    private DevRuntimeConfig(byte[]? contents)
+    {
+        Contents = contents;
+    }
+
+    /// <summary>The file's contents, or null where there is none.</summary>
+    internal byte[]? Contents { get; }
+
+    /// <summary>
+    ///     There is no runtimeconfig.dev.json, or the host cannot read the one there is (the host makes nothing of
+    ///     either).
+    /// </summary>
+    public static DevRuntimeConfig Absent { get; } = new(null);
+
+    /// <summary>A runtimeconfig.dev.json whose whole contents are <paramref name="contents" />, which are copied.</summary>
+    public static DevRuntimeConfig Of(byte[] contents)
+    {
+        ArgumentNullException.ThrowIfNull(contents);
+        return new DevRuntimeConfig([..contents]);
+    }
+}
+
+/// <summary>
 ///     Helpers for the "configProperties" section of a runtimeconfig.json file: the runtime knobs which the .NET host
 ///     hands to the runtime at process startup, and which managed code reads back through <c>System.AppContext</c>.
 /// </summary>
 public static class ConfigProperties
 {
     /// <summary>
-    ///     Read the "configProperties" of a runtimeconfig.json file as the .NET host on this platform reads them: the
-    ///     properties it hands the runtime, which managed code reads back through <c>AppContext.GetData</c>.
+    ///     Read the "configProperties" of an application's runtimeconfig.json and runtimeconfig.dev.json as the .NET
+    ///     host on this platform reads them: the properties it hands the runtime, which managed code reads back
+    ///     through <c>AppContext.GetData</c>.
     /// </summary>
-    /// <param name="runtimeConfig">The whole contents of the file. This is not modified or kept.</param>
+    /// <param name="runtimeConfig">
+    ///     The whole contents of the runtimeconfig.json, or null where there is none (which the host reads as no
+    ///     options at all). This is not modified or kept.
+    /// </param>
+    /// <param name="devRuntimeConfig">The runtimeconfig.dev.json beside it, which the host reads first.</param>
     /// <param name="rollForwardVariable">
     ///     The value of the environment variable DOTNET_ROLL_FORWARD in the environment the application is launched
     ///     in, or null where it is unset (as it usually is). The host reads it with each framework reference, and
@@ -107,21 +140,29 @@ public static class ConfigProperties
     ///         Every value in the property bag is a string. A string property is its value, cut short at a NUL, since
     ///         the host hands the runtime C strings; anything else is written back out as compact JSON, escaping only
     ///         <c>"</c>, <c>\</c> and the C0 controls. A name is cut short at a NUL too, so two names which differ only
-    ///         after one are one property. Where several properties share a name, hostfxr 11 keeps the first and
-    ///         hostfxr 7 to 10 keep the last, so this answers only where the two give the same string.
+    ///         after one are one property. Where several properties share a name, in one file or across the two,
+    ///         hostfxr 11 keeps the first (so the runtimeconfig.dev.json's) and hostfxr 7 to 10 keep the last (so the
+    ///         runtimeconfig.json's), so this answers only where the two give the same string.
     ///     </para>
     ///     <para>
-    ///         The host reads the file as a runtimeconfig.json, not as a runtimeconfig.dev.json, so a file with no
-    ///         "runtimeOptions" is one it refuses. It reads the rest of "runtimeOptions" as well, and refuses the file
-    ///         where that is wrong: a "rollForward" which names no policy, a "rollForward" beside an "applyPatches" or
-    ///         a "rollForwardOnNoCandidateFx" anywhere in the file, an "additionalProbingPaths" which is neither a
-    ///         string nor an array, a framework named twice, "includedFrameworks" beside "framework" or "frameworks",
-    ///         and, where there is a framework reference, a DOTNET_ROLL_FORWARD which names no policy. Whether the host
-    ///         then finds the frameworks the file names is not checked.
+    ///         The host reads both files into one set of options: the runtimeconfig.dev.json first, then the
+    ///         runtimeconfig.json. A runtimeconfig.json with no "runtimeOptions" is one it refuses. It reads the rest of
+    ///         "runtimeOptions" as well, and refuses the application where that is wrong: a "rollForward" which names
+    ///         no policy, a "rollForward" beside an "applyPatches" or a "rollForwardOnNoCandidateFx" anywhere in the
+    ///         two files, an "additionalProbingPaths" which is neither a string nor an array, a framework named twice
+    ///         in a "frameworks" (counting those read before it, from either file), "includedFrameworks" after
+    ///         "framework" or "frameworks" (in either file), and, where there is a framework reference, a
+    ///         DOTNET_ROLL_FORWARD which names no policy. Whether the host then finds the frameworks named is not
+    ///         checked.
+    ///     </para>
+    ///     <para>
+    ///         The host ignores a runtimeconfig.dev.json which it cannot parse, or whose options it would refuse in a
+    ///         runtimeconfig.json; but it keeps what it read of those options before it stopped, its
+    ///         "configProperties" among them, and that counts in reading the runtimeconfig.json.
     ///     </para>
     ///     <para>
     ///         hostpolicy, which comes with the runtime the application runs on, puts some properties in the property
-    ///         bag itself, and refuses to launch an application whose runtimeconfig.json sets one of them:
+    ///         bag itself, and refuses to launch an application whose runtimeconfig files set one of them:
     ///         <c>TRUSTED_PLATFORM_ASSEMBLIES</c>, <c>NATIVE_DLL_SEARCH_DIRECTORIES</c>,
     ///         <c>PLATFORM_RESOURCE_ROOTS</c>, <c>APP_CONTEXT_BASE_DIRECTORY</c>, <c>APP_CONTEXT_DEPS_FILES</c>,
     ///         <c>FX_DEPS_FILE</c>, <c>PROBING_DIRECTORIES</c> and <c>RUNTIME_IDENTIFIER</c>, compared exactly; and
@@ -130,10 +171,7 @@ public static class ConfigProperties
     ///     </para>
     ///     <para>
     ///         This is not the whole property bag: the host adds its own properties, and those of the frameworks the
-    ///         application runs on. Nor is it the last word where a runtimeconfig.dev.json lies beside the file: the
-    ///         host reads that too, and where both set a property, hostfxr 7 to 10 keep this file's value and
-    ///         hostfxr 11 the dev file's. So these values are what <c>AppContext.GetData</c> returns only where no
-    ///         runtimeconfig.dev.json sets the same names.
+    ///         application runs on.
     ///     </para>
     ///     <para>
     ///         What is not reproduced: a number the host holds as a double (one with a fraction or an exponent, or an
@@ -152,53 +190,71 @@ public static class ConfigProperties
     ///         nests deeper than <see cref="HostJson.MaxDepth" />.
     ///     </para>
     /// </remarks>
-    public static ConfigPropertiesResult Parse(byte[] runtimeConfig, string? rollForwardVariable)
+    public static ConfigPropertiesResult Parse(byte[]? runtimeConfig, DevRuntimeConfig devRuntimeConfig,
+        string? rollForwardVariable)
     {
+        ArgumentNullException.ThrowIfNull(devRuntimeConfig);
         // The host's page size need not be this process's (an x64 host under Rosetta has 4 KiB pages where the arm64
         // one has 16 KiB), so read as if pages were the smallest any platform has: see FrameworkResolution.
-        return Parse(runtimeConfig, rollForwardVariable, HostJson.CurrentPlatform, HostJson.SmallestPageSize);
+        return Parse(runtimeConfig, devRuntimeConfig.Contents, rollForwardVariable, HostJson.CurrentPlatform,
+            HostJson.SmallestPageSize);
     }
 
     /// <summary>
-    ///     <see cref="Parse(byte[], string)" />, as the host reads the file on <paramref name="platform" />, with
-    ///     pages of <paramref name="pageSize" /> bytes.
+    ///     <see cref="Parse(byte[], DevRuntimeConfig, string)" />, with the runtimeconfig.dev.json's contents (null
+    ///     where there is none), as the host reads the files on <paramref name="platform" />, with pages of
+    ///     <paramref name="pageSize" /> bytes.
     /// </summary>
-    internal static ConfigPropertiesResult Parse(byte[] runtimeConfig, string? rollForwardVariable,
-        HostPlatform platform, int pageSize)
+    internal static ConfigPropertiesResult Parse(byte[]? runtimeConfig, byte[]? devRuntimeConfig,
+        string? rollForwardVariable, HostPlatform platform, int pageSize)
     {
-        return HostJson.Parse(runtimeConfig, platform, pageSize) switch
-        {
-            HostJsonParse.Parsed parsed => FromDocument(parsed.Root, rollForwardVariable),
-            HostJsonParse.Rejected rejected => ConfigPropertiesResult.HostWouldReject(
-                $"The host cannot read this runtimeconfig.json: {rejected.Reason}"),
-            HostJsonParse.Unknowable unknowable => ConfigPropertiesResult.NotReproducible(unknowable.Reason),
-            var other => throw new InvalidOperationException($"unrecognised parse outcome {other}")
-        };
-    }
+        // hostfxr's runtime_config_t::ensure_parsed: the dev file first, ignored where it cannot be parsed.
+        HostJsonValue.Object? devRoot = null;
+        if (devRuntimeConfig is not null)
+            switch (HostJson.Parse(devRuntimeConfig, platform, pageSize))
+            {
+                case HostJsonParse.Parsed parsed:
+                    devRoot = parsed.Root;
+                    break;
+                case HostJsonParse.Rejected:
+                    break;
+                case HostJsonParse.Unknowable unknowable:
+                    return ConfigPropertiesResult.NotReproducible(
+                        $"Whether the host can read the runtimeconfig.dev.json is not known: {unknowable.Reason}");
+                case var other:
+                    throw new InvalidOperationException($"unrecognised parse outcome {other}");
+            }
 
-    /// <summary>
-    ///     hostfxr's <c>runtime_config_t::ensure_parsed</c> and <c>parse_opts</c>, which fill <c>m_properties</c>
-    ///     and then read on, failing the file where the rest of <c>runtimeOptions</c> is wrong.
-    /// </summary>
-    private static ConfigPropertiesResult FromDocument(HostJsonValue.Object root, string? rollForwardVariable)
-    {
-        if (root.FirstMember("runtimeOptions") is not { } options)
-            return ConfigPropertiesResult.HostWouldReject(
-                "This runtimeconfig.json has no `runtimeOptions`, so the host counts it as invalid.");
+        HostJsonValue.Object? mainRoot = null;
+        if (runtimeConfig is not null)
+            switch (HostJson.Parse(runtimeConfig, platform, pageSize))
+            {
+                case HostJsonParse.Parsed parsed:
+                    mainRoot = parsed.Root;
+                    break;
+                case HostJsonParse.Rejected rejected:
+                    // The host has read the dev file by now, and its behaviour on that may already be undefined.
+                    return RuntimeOptionsWalk.DevFileIsDefined(devRoot, rollForwardVariable)
+                        ? ConfigPropertiesResult.HostWouldReject(
+                            $"The host cannot read this runtimeconfig.json: {rejected.Reason}")
+                        : ConfigPropertiesResult.NotReproducible(
+                            $"The host cannot read this runtimeconfig.json ({rejected.Reason.TrimEnd('.')}), but its behaviour on the runtimeconfig.dev.json, which it reads first, is undefined.");
+                case HostJsonParse.Unknowable unknowable:
+                    return ConfigPropertiesResult.NotReproducible(unknowable.Reason);
+                case var other:
+                    throw new InvalidOperationException($"unrecognised parse outcome {other}");
+            }
 
-        switch (RuntimeOptionsWalk.Walk(options, rollForwardVariable))
+        switch (RuntimeOptionsWalk.Walk(devRoot, mainRoot, rollForwardVariable))
         {
-            case OptionsWalk.Read { Options.ConfigProperties: { } configProperties }:
-                return FromConfigProperties(configProperties);
-            case OptionsWalk.Read:
-                return ConfigPropertiesResult.Properties(
-                    new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(StringComparer.Ordinal)));
+            case OptionsWalk.Read read:
+                return FromConfigProperties(read.Options.ConfigProperties);
             case OptionsWalk.Invalid invalid:
                 return ConfigPropertiesResult.HostWouldReject(
                     $"The host refuses this runtimeconfig.json. {invalid.Reason}");
             case OptionsWalk.Undefined undefined:
                 return ConfigPropertiesResult.NotReproducible(
-                    $"The host's behaviour on this runtimeconfig.json is undefined. {undefined.Reason}");
+                    $"The host's behaviour on these runtimeconfig files is undefined. {undefined.Reason}");
             case OptionsWalk.Unknowable unknowable:
                 return ConfigPropertiesResult.NotReproducible(unknowable.Reason);
             case var other:
@@ -206,13 +262,17 @@ public static class ConfigProperties
         }
     }
 
-    private static ConfigPropertiesResult FromConfigProperties(HostJsonValue.Object configProperties)
+    /// <summary>
+    ///     The property bag hostfxr makes of <paramref name="configProperties" />, each <c>configProperties</c> it read,
+    ///     in the order it read them.
+    /// </summary>
+    private static ConfigPropertiesResult FromConfigProperties(IReadOnlyList<HostJsonValue.Object> configProperties)
     {
         // The host keys its properties by name up to a NUL. hostfxr 7 to 10 assign each member in turn, so the last of
-        // a name stands; hostfxr 11 skips a name it has already seen, so the first does. Nothing between matters.
+        // a name stands, across both files; hostfxr 11 skips a name it has already seen, so the first does. Nothing between matters.
         var names = new List<HostString>();
         var occurrences = new Dictionary<HostString, (HostJsonValue First, HostJsonValue Last, int Count)>();
-        foreach (var member in configProperties.Members)
+        foreach (var member in configProperties.SelectMany(properties => properties.Members))
         {
             var name = member.Key.TruncatedAtNul();
             if (occurrences.TryGetValue(name, out var seen))
@@ -239,13 +299,13 @@ public static class ConfigProperties
             // list: measured, "/tmp:/bin:" comes back as "/tmp:/bin" from .NET 11 and unchanged from .NET 8 to 10.
             if (text == AppPathsName)
                 return ConfigPropertiesResult.NotReproducible(
-                    $"This runtimeconfig.json sets the property '{AppPathsName}'. From .NET 11 the runtime reads it back from its binder, which normalises the list of paths in a way this library does not model.");
+                    $"The runtimeconfig files set the property '{AppPathsName}'. From .NET 11 the runtime reads it back from its binder, which normalises the list of paths in a way this library does not model.");
 
             // hostpolicy puts DOTNET_STARTUP_HOOKS from the environment it is launched in before this, so the value
             // depends on more than the file.
             if (text == StartupHooksName)
                 return ConfigPropertiesResult.NotReproducible(
-                    $"This runtimeconfig.json sets the property '{StartupHooksName}'. Where the environment the application is launched in sets DOTNET_STARTUP_HOOKS, the host puts that before this value, so what the runtime sees depends on more than this file.");
+                    $"The runtimeconfig files set the property '{StartupHooksName}'. Where the environment the application is launched in sets DOTNET_STARTUP_HOOKS, the host puts that before this value, so what the runtime sees depends on more than the files.");
 
             var (first, last, count) = occurrences[name];
 
@@ -259,7 +319,7 @@ public static class ConfigProperties
 
                 if (!string.Equals(value, lastValue, StringComparison.Ordinal))
                     return ConfigPropertiesResult.NotReproducible(
-                        $"This runtimeconfig.json sets the property '{text}' {count} times, to different values. hostfxr 11 keeps the first, which is '{value}', and hostfxr 7 to 10 keep the last, which is '{lastValue}', so the value depends on which hostfxr is installed.");
+                        $"The runtimeconfig files set the property '{text}' {count} times, to different values. hostfxr 11 keeps the first (the runtimeconfig.dev.json's, if it sets it), which is '{value}', and hostfxr 7 to 10 keep the last (the runtimeconfig.json's, if it sets it), which is '{lastValue}', so the value depends on which hostfxr is installed.");
             }
 
             properties[text] = value!;
@@ -276,7 +336,7 @@ public static class ConfigProperties
     ///     says; or null where hostpolicy takes them.
     /// </summary>
     /// <remarks>
-    ///     hostpolicy comes with the runtime the application runs on, which <see cref="Parse(byte[], string)" /> does
+    ///     hostpolicy comes with the runtime the application runs on, which <see cref="Parse(byte[], DevRuntimeConfig, string)" /> does
     ///     not know, so this reproduces hostpolicy 7 to 11, and answers only where they agree. The refusal comes before
     ///     the runtime sees any property, so it stands whatever the runtime would have made of the others.
     /// </remarks>
@@ -298,19 +358,19 @@ public static class ConfigProperties
 
         if (claimed.Count > 0)
             return ConfigPropertiesResult.HostWouldReject(
-                $"This runtimeconfig.json sets {string.Join(", ", claimed.Select(name => $"'{name}'"))}, which the host sets itself{(claimed.Contains(AppPathsName) ? $" ('{AppPathsName}' because '{SetAppPathsName}' is true)" : "")}. hostpolicy refuses to launch the application, with LibHostDuplicateProperty: \"It is invalid to specify values for properties populated by the hosting layer in the application's .runtimeconfig.json\".");
+                $"The runtimeconfig files set {string.Join(", ", claimed.Select(name => $"'{name}'"))}, which the host sets itself{(claimed.Contains(AppPathsName) ? $" ('{AppPathsName}' because '{SetAppPathsName}' is true)" : "")}. hostpolicy refuses to launch the application, with LibHostDuplicateProperty: \"It is invalid to specify values for properties populated by the hosting layer in the application's .runtimeconfig.json\".");
 
         if (names.Any(name => name.Is(HostRuntimeContractName)))
             return ConfigPropertiesResult.NotReproducible(
-                $"This runtimeconfig.json sets the property '{HostRuntimeContractName}'. hostpolicy 8 on set it themselves, and refuse to launch the application; hostpolicy 7 hands it to the runtime. Which runs is decided by the runtime the application runs on.");
+                $"The runtimeconfig files set the property '{HostRuntimeContractName}'. hostpolicy 8 on set it themselves, and refuse to launch the application; hostpolicy 7 hands it to the runtime. Which runs is decided by the runtime the application runs on.");
 
         if (names.FirstOrDefault(name => SingleFileHostNames.Any(name.Is)) is { } singleFile)
             return ConfigPropertiesResult.NotReproducible(
-                $"This runtimeconfig.json sets the property '{singleFile}'. For a single-file application, hostpolicy 7 and 8 set it themselves (the static single-file host, at least), and refuse to launch the application; hostpolicy 9 on hand it to the runtime. Which runs is decided by how the application is deployed and the runtime it runs on.");
+                $"The runtimeconfig files set the property '{singleFile}'. For a single-file application, hostpolicy 7 and 8 set it themselves (the static single-file host, at least), and refuse to launch the application; hostpolicy 9 on hand it to the runtime. Which runs is decided by how the application is deployed and the runtime it runs on.");
 
         if (setsAppPaths && switches.Contains(true))
             return ConfigPropertiesResult.NotReproducible(
-                $"This runtimeconfig.json sets the property '{AppPathsName}', and spells '{SetAppPathsName}' so that whether it is true depends on the generation of hostfxr or on the order of hostpolicy's hash table. Where it is true, the host sets '{AppPathsName}' itself and refuses to launch the application.");
+                $"The runtimeconfig files set the property '{AppPathsName}', and spells '{SetAppPathsName}' so that whether it is true depends on the generation of hostfxr or on the order of hostpolicy's hash table. Where it is true, the host sets '{AppPathsName}' itself and refuses to launch the application.");
 
         return null;
     }
