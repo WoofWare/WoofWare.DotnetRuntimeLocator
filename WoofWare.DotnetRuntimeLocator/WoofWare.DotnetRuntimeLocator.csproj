@@ -30,7 +30,7 @@
     <Compile Include="InteropStructs.cs"/>
     <Compile Include="ResolvedFramework.cs"/>
     <Compile Include="Boilerplate.cs"/>
-    <Compile Include="RuntimeConfigOptions.cs"/>
+    <Compile Include="RollForward.cs"/>
     <Compile Include="ConfigPropertiesParse.cs"/>
     <EmbeddedResource Include="SurfaceBaseline.txt"/>
     <EmbeddedResource Include="version.json"/>

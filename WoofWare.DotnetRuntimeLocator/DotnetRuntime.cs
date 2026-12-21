@@ -3,8 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 [assembly: InternalsVisibleTo("Test")]
 
@@ -125,47 +123,61 @@ public static partial class DotnetRuntime
                    $"Unable to parse the value of environment variable DOTNET_ROLL_FORWARD, which was: '{rollForwardEnvVar}'. hostfxr accepts exactly the six policy names (Disable, LatestPatch, Minor, LatestMinor, Major, LatestMajor), in any casing but with nothing added, and refuses to launch on anything else.");
     }
 
-    /// <returns>For each requested runtime in the RuntimeOptions, the resolved place in which to find that runtime.</returns>
-    internal static IReadOnlyDictionary<string, DotnetRuntimeSelection> SelectRuntime(RuntimeOptions options,
+    /// <summary>
+    ///     For each framework the runtimeconfig <paramref name="runtimeConfig" /> names, where it is installed in
+    ///     <paramref name="env" />. The runtimeconfig is read as <see cref="SelectForDll" /> reads one, with no
+    ///     runtimeconfig.dev.json beside it.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, DotnetRuntimeSelection> SelectRuntime(byte[] runtimeConfig,
         DotnetEnvironmentInfo env)
     {
-        var rollForward = ApplyRollForwardEnv(options.RollForward ?? RollForward.Minor);
-
-        IReadOnlyDictionary<string, RequestedFramework> desiredVersions;
-        if (options.IncludedFrameworks == null)
+        const string path = "<the given runtimeconfig>";
+        var config = ParseHostJson(runtimeConfig, path) switch
         {
-            if (options.Framework == null)
+            HostJsonFile.Parsed parsed => ParseConfig(parsed.Root, path),
+            HostJsonFile.Invalid invalid => new ConfigForResolution.Invalid(invalid.Reason),
+            HostJsonFile.Unknowable unknowable => new ConfigForResolution.Unsupported(unknowable.Reason),
+            var other => throw new InvalidOperationException($"unrecognised parse outcome {other}")
+        };
+
+        return SelectRuntime(ReferencesToSelect(config, path), env);
+    }
+
+    /// <summary>
+    ///     The framework references whose frameworks <see cref="SelectForDll" /> looks for, given what hostfxr reads
+    ///     from the runtimeconfig at <paramref name="path" />. A runtimeconfig which is not framework-dependent makes
+    ///     none.
+    /// </summary>
+    /// <exception cref="FileNotFoundException">There is no runtimeconfig.</exception>
+    /// <exception cref="InvalidDataException">hostfxr would report the runtimeconfig as invalid.</exception>
+    /// <exception cref="NotSupportedException">The runtimeconfig holds a setting which is not modelled.</exception>
+    private static IReadOnlyList<FrameworkReference> ReferencesToSelect(ConfigForResolution config, string path)
+    {
+        return config switch
+        {
+            ConfigForResolution.Present present => present.Config.References,
+            ConfigForResolution.Absent => throw new FileNotFoundException(
+                $"SelectForDll requires the DLL's runtimeconfig.json, which does not exist: {path}", path),
+            ConfigForResolution.Invalid invalid => throw new InvalidDataException(invalid.Reason),
+            ConfigForResolution.Unsupported unsupported => throw new NotSupportedException(unsupported.Reason),
+            var other => throw new InvalidOperationException($"unrecognised config outcome {other}")
+        };
+    }
+
+    /// <returns>For each of <paramref name="references" />, the resolved place in which to find that framework.</returns>
+    private static IReadOnlyDictionary<string, DotnetRuntimeSelection> SelectRuntime(
+        IReadOnlyList<FrameworkReference> references, DotnetEnvironmentInfo env)
+    {
+        // hostfxr refuses a runtimeconfig which names one framework twice, so the names are distinct.
+        return references.ToDictionary(
+            reference => reference.Name,
+            reference =>
             {
-                if (options.Frameworks == null)
-                    throw new InvalidDataException(
-                        "Expected runtimeconfig.json file to have either a framework or frameworks entry, but it had neither");
-
-                desiredVersions = SoleVersionPerFramework(options.Frameworks);
-            }
-            else
-            {
-                desiredVersions = new Dictionary<string, RequestedFramework>
-                {
-                    { options.Framework.Name, RequestedFramework.Of(options.Framework) }
-                };
-            }
-        }
-        else
-        {
-            desiredVersions = SoleVersionPerFramework(options.IncludedFrameworks);
-        }
-
-        var rollForwardToPrerelease = RollForwardToPrereleaseFromEnv();
-
-        return desiredVersions.Select(desired =>
-        {
-            // hostfxr's runtime_config.cpp gives a framework reference prefer_release when the requested
-            // version is a release and DOTNET_ROLL_FORWARD_TO_PRERELEASE is not set.
-            var preferRelease = !desired.Value.ParsedVersion.IsPrerelease && !rollForwardToPrerelease;
-            var installed = ResolveAgainstInstalled(desired.Key, desired.Value, rollForward, preferRelease, env);
-            return (desired.Key,
-                installed is null ? new DotnetRuntimeSelection() : new DotnetRuntimeSelection(installed));
-        }).ToDictionary();
+                var installed = ResolveAgainstInstalled(reference.Name, reference.Requested, reference.Policy,
+                    reference.PreferRelease, env);
+                return installed is null ? new DotnetRuntimeSelection() : new DotnetRuntimeSelection(installed);
+            },
+            StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -240,27 +252,6 @@ public static partial class DotnetRuntime
         }
 
         return caseVariant;
-    }
-
-    /// <summary>
-    ///     The version each named framework is requested at, rejecting a list which names one framework more
-    ///     than once.
-    /// </summary>
-    private static IReadOnlyDictionary<string, RequestedFramework> SoleVersionPerFramework(
-        IReadOnlyList<RuntimeConfigFramework> frameworks)
-    {
-        return frameworks
-            .GroupBy(x => x.Name)
-            .Select(data =>
-            {
-                var requested = data.ToList();
-                if (requested.Count != 1)
-                    throw new InvalidDataException(
-                        $"Unexpectedly had not-exactly-one version desired for framework {data.Key}: {string.Join(", ", requested.Select(x => x.Version))}");
-
-                return (data.Key, RequestedFramework.Of(requested[0]));
-            })
-            .ToDictionary();
     }
 
     /// <summary>
@@ -391,18 +382,6 @@ public static partial class DotnetRuntime
         return !negated && accumulated == 1;
     }
 
-    private static JsonSerializerOptions _options = new() {PropertyNameCaseInsensitive = true, Converters = { new JsonStringEnumConverter<RollForward>() }};
-
-    /// <summary>
-    /// Parse a runtimeconfig.json file.
-    /// </summary>
-    /// <param name="contents">Contents of the runtimeconfig.json file to parse.</param>
-    /// <exception cref="NullReferenceException">I think this can't happen, but the docs suggest that deserialization might return null.</exception>
-    public static RuntimeConfig? DeserializeRuntimeConfig(string contents)
-    {
-        return JsonSerializer.Deserialize<RuntimeConfig>(contents, _options);
-    }
-
     /// <summary>
     ///     Given a .NET executable DLL, compute the path at which its runtimeconfig.json sits: the file is named
     ///     after the DLL and lives beside it. The file is not required to exist, and this method does not check.
@@ -429,6 +408,21 @@ public static partial class DotnetRuntime
     ///     Given a .NET executable DLL, identify the most appropriate .NET runtime to run it.
     ///     This is pretty half-baked at the moment; test this yourself to make sure it does what you want it to!
     /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         The runtimeconfig.json is read as <see cref="ResolveFrameworksForDll" /> reads it, which is as hostfxr
+    ///         reads it, together with any runtimeconfig.dev.json beside it: property names are case-sensitive, the
+    ///         first of two equal names counts, comments are allowed, and a runtimeconfig which hostfxr refuses is
+    ///         refused. A runtimeconfig which names no framework with <c>framework</c> or <c>frameworks</c> (a
+    ///         self-contained application's, say, or one whose <c>runtimeOptions</c> is null) selects no framework.
+    ///     </para>
+    ///     <para>
+    ///         Each framework the runtimeconfig names is looked for in the installation on its own, without
+    ///         following that framework's own runtimeconfig to the frameworks it is built on, as hostfxr does. A
+    ///         framework which is not installed is left out of the answer, where hostfxr would refuse to launch.
+    ///         <see cref="ResolveFrameworksForDll" /> does both as hostfxr does.
+    ///     </para>
+    /// </remarks>
     /// <param name="dllPath">Path to an OutputType=Exe .dll file.</param>
     /// <param name="dotnet">
     ///     Path to the `dotnet` binary which you would use e.g. in `dotnet exec` to run the DLL specified by
@@ -439,6 +433,15 @@ public static partial class DotnetRuntime
     ///     DLL, search these folders; if a DLL name appears in multiple of these folders, the earliest is correct for that
     ///     DLL.
     /// </returns>
+    /// <exception cref="ArgumentException"><paramref name="dllPath" /> does not end in ".dll".</exception>
+    /// <exception cref="FileNotFoundException">The DLL's runtimeconfig.json does not exist.</exception>
+    /// <exception cref="InvalidDataException">
+    ///     hostfxr would refuse the runtimeconfig.json as invalid, or DOTNET_ROLL_FORWARD is not a policy name.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    ///     The runtimeconfig.json, or a runtimeconfig.dev.json beside it, holds a setting which
+    ///     <see cref="ResolveFrameworksForDll" /> does not model, or one on which hostfxr's behaviour is undefined.
+    /// </exception>
     public static IReadOnlyList<string> SelectForDll(string dllPath, string? dotnet = null)
     {
         if (!dllPath.EndsWith(".dll", StringComparison.Ordinal))
@@ -449,17 +452,13 @@ public static partial class DotnetRuntime
         var dllParentDir = dll.Directory ?? throw new ArgumentException($"dll path {dllPath} had no parent");
 
         var configFilePath = RuntimeConfigPathForDll(dllPath);
-
-        // It appears to be undocumented why this returns a nullable, and the Rider decompiler doesn't suggest there are
-        // any code paths where it can return null?
-        var contents = File.ReadAllText(configFilePath);
-        var runtimeConfig = DeserializeRuntimeConfig(contents) ?? throw new NullReferenceException($"Failed to parse contents of file {configFilePath} as a runtime config");
+        var references = ReferencesToSelect(ReadConfigForResolution(configFilePath), configFilePath);
 
         var availableRuntimes = dotnet == null
             ? DotnetEnvironmentInfo.Get()
             : DotnetEnvironmentInfo.GetSpecific(new FileInfo(dotnet));
 
-        var runtimes = SelectRuntime(runtimeConfig.RuntimeOptions, availableRuntimes);
+        var runtimes = SelectRuntime(references, availableRuntimes);
 
         return runtimes.SelectMany(runtime => runtime.Value.Visit(framework => new[] { $"{framework.Path}/{framework.Version}" },
             sdk => [sdk.Path],
@@ -479,13 +478,5 @@ public static partial class DotnetRuntime
     /// </summary>
     /// <param name="Version">The version exactly as the runtimeconfig spelled it.</param>
     /// <param name="ParsedVersion">That version parsed, for the precedence comparisons.</param>
-    private record RequestedFramework(string Version, FxVersion ParsedVersion)
-    {
-        public static RequestedFramework Of(RuntimeConfigFramework framework)
-        {
-            return new RequestedFramework(
-                framework.Version,
-                FxVersion.Parse(framework.Version, $"framework '{framework.Name}'"));
-        }
-    }
+    private record RequestedFramework(string Version, FxVersion ParsedVersion);
 }

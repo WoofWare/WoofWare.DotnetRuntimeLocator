@@ -40,9 +40,9 @@ public static partial class DotnetRuntime
     ///         <c>&lt;name&gt;.runtimeconfig.json</c> is read, and the frameworks it names (its base frameworks) are
     ///         resolved in turn. Two references to one framework are reconciled as hostfxr reconciles them, restarting
     ///         the walk when a later reference asks for a higher version than an earlier one was resolved at.
-    ///         Runtimeconfig files are read as hostfxr reads them, not as <see cref="DeserializeRuntimeConfig" />
-    ///         does: byte for byte with the rules of the host's own JSON reader in hostfxr 7 to 11, so property names
-    ///         are case-sensitive, the first of two equal names counts, and comments are allowed.
+    ///         Runtimeconfig files are read as hostfxr reads them: byte for byte with the rules of the host's own JSON
+    ///         reader in hostfxr 7 to 11, so property names are case-sensitive, the first of two equal names counts, and
+    ///         comments are allowed.
     ///     </para>
     ///     <para>
     ///         The answer is in the order of hostfxr's own list, less the application, which hostfxr puts first. A
@@ -458,6 +458,15 @@ public static partial class DotnetRuntime
             return new HostJsonFile.Invalid($"hostfxr cannot read {path}: {e.Message}");
         }
 
+        return ParseHostJson(bytes, path);
+    }
+
+    /// <summary>
+    ///     Parse <paramref name="bytes" />, the contents of the file at <paramref name="path" />, as hostfxr's
+    ///     <c>json_parser_t::parse_file</c> parses them.
+    /// </summary>
+    private static HostJsonFile ParseHostJson(byte[] bytes, string path)
+    {
         // The host's page size need not be this process's: on arm64 macOS, with 16 KiB pages, an x64 host runs under
         // Rosetta with 4 KiB pages. Every page size is a whole number of 4 KiB, so a file which may end at a page
         // boundary for some host ends at a 4 KiB boundary, and reading as if pages were 4 KiB gives no answer
@@ -661,7 +670,7 @@ public static partial class DotnetRuntime
         // hostfxr ignores a failure to parse the version, and goes on with an empty one.
         var parsedVersion = FxVersion.ParseOrNull(version!);
         if (parsedVersion is null)
-            return (null, undefined($"the framework version '{version}', which does not parse"));
+            return (null, undefined($"the version '{version}' of framework '{name}', which does not parse"));
 
         if (HasWidePrereleaseIdentifier(parsedVersion))
             return (null, new ConfigForResolution.Unsupported(WidePrereleaseRefusal(version!)));

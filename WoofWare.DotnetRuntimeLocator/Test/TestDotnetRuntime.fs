@@ -59,6 +59,23 @@ module TestDotnetRuntime =
         Path.GetFileName path |> shouldEqual "no-such-app.runtimeconfig.json"
         File.Exists path |> shouldEqual false
 
+    /// A DLL with no runtimeconfig.json beside it is not one `SelectForDll` can answer for.
+    [<Test>]
+    let ``SelectForDll requires the runtimeconfig to exist`` () =
+        let dir =
+            Path.Combine (Path.GetTempPath (), "locator-test-" + Path.GetRandomFileName ())
+
+        Directory.CreateDirectory dir |> ignore<DirectoryInfo>
+
+        try
+            let dll = Path.Combine (dir, "app.dll")
+            File.WriteAllText (dll, "not an assembly")
+
+            Assert.Throws<FileNotFoundException> (fun () -> DotnetRuntime.SelectForDll dll |> ignore)
+            |> ignore
+        finally
+            Directory.Delete (dir, true)
+
     [<Test>]
     let ``RuntimeConfigPathForDll rejects a non-dll`` () =
         let exn =

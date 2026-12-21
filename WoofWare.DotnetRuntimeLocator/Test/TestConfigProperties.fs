@@ -128,6 +128,22 @@ module TestConfigProperties =
             """["😀"]""", """["😀"]"""
         ]
 
+    /// This test assembly's own runtimeconfig.json, as the SDK wrote it. Which properties the SDK writes is its
+    /// business, so this asserts only the one it puts in every runtimeconfig.json.
+    [<Test>]
+    let ``this test assembly's runtimeconfig is read`` () =
+        let assembly = Reflection.Assembly.GetExecutingAssembly ()
+
+        let path =
+            IO.Path.Combine (
+                IO.Path.GetDirectoryName assembly.Location,
+                $"%s{assembly.GetName().Name}.runtimeconfig.json"
+            )
+
+        readOk (IO.File.ReadAllText path)
+        |> Map.tryFind "System.Runtime.Serialization.EnableUnsafeBinaryFormatterSerialization"
+        |> shouldEqual (Some "false")
+
     [<Test>]
     let ``values are what the host was measured to make of them`` () =
         for value, expected in measured do

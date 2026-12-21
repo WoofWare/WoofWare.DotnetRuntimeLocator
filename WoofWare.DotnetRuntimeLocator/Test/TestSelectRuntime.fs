@@ -29,15 +29,34 @@ module TestSelectRuntime =
 
         DotnetEnvironmentInfo ("10.0.0", "0000000", [], frameworks)
 
-    let private requesting (rollForward : RollForward) (version : string) : RuntimeOptions =
-        RuntimeOptions (
-            Tfm = "net8.0",
-            RollForward = rollForward,
-            Framework = RuntimeConfigFramework (Name = frameworkName, Version = version)
-        )
+    /// A runtimeconfig.json requesting `version` of Microsoft.NETCore.App under `rollForward`.
+    let private requesting (rollForward : RollForward) (version : string) : byte[] =
+        let framework =
+            Text.Json.Nodes.JsonObject (
+                dict
+                    [
+                        "name", Text.Json.Nodes.JsonValue.Create frameworkName :> Text.Json.Nodes.JsonNode
+                        "version", Text.Json.Nodes.JsonValue.Create version
+                    ]
+            )
+
+        let options =
+            Text.Json.Nodes.JsonObject (
+                dict
+                    [
+                        "tfm", Text.Json.Nodes.JsonValue.Create "net8.0" :> Text.Json.Nodes.JsonNode
+                        "rollForward", Text.Json.Nodes.JsonValue.Create (string rollForward)
+                        "framework", framework :> Text.Json.Nodes.JsonNode
+                    ]
+            )
+
+        Text.Json.Nodes
+            .JsonObject(dict [ "runtimeOptions", options :> Text.Json.Nodes.JsonNode ])
+            .ToJsonString ()
+        |> Text.Encoding.UTF8.GetBytes
 
     /// The version `SelectRuntime` picks for the one framework requested, if it picks one.
-    let private select (options : RuntimeOptions) (env : DotnetEnvironmentInfo) : Version option =
+    let private select (options : byte[]) (env : DotnetEnvironmentInfo) : Version option =
         let selection = DotnetRuntime.SelectRuntime (options, env)
 
         selection.[frameworkName]
@@ -139,8 +158,9 @@ module TestSelectRuntime =
         selectUnderEnv (Some "latestMAJOR") |> shouldEqual (Some (Version "10.0.7"))
 
     /// `strcasecmp` compares the whole string, so anything but a policy name makes hostfxr
-    /// refuse to launch ("Invalid value for environment variable 'DOTNET_ROLL_FORWARD'"):
-    /// padding is not trimmed, and the numeric form of the enum is not a name.
+    /// refuse to launch ("Invalid value for environment variable 'DOTNET_ROLL_FORWARD'"), which
+    /// is refused as an invalid runtimeconfig: padding is not trimmed, and the numeric form of the
+    /// enum is not a name.
     [<TestCase(" latestMAJOR ")>]
     [<TestCase("LatestMajor\n")>]
     [<TestCase("\tMajor")>]
@@ -149,7 +169,7 @@ module TestSelectRuntime =
     [<NonParallelizable>]
     let ``DOTNET_ROLL_FORWARD must be exactly a policy name`` (value : string) =
         let exn =
-            Assert.Throws<ArgumentException> (fun () -> selectUnderEnv (Some value) |> ignore)
+            Assert.Throws<InvalidDataException> (fun () -> selectUnderEnv (Some value) |> ignore)
 
         exn.Message |> shouldContainText "DOTNET_ROLL_FORWARD"
 
@@ -201,7 +221,7 @@ module TestSelectRuntime =
 
             let padded = spelling.Insert (position % (spelling.Length + 1), string extra)
 
-            Assert.Throws<ArgumentException> (fun () -> selectUnderEnv (Some padded) |> ignore)
+            Assert.Throws<InvalidDataException> (fun () -> selectUnderEnv (Some padded) |> ignore)
             |> ignore
 
         let genExtra = Gen.elements [ ' ' ; '\n' ; '\t' ; '\r' ; '0' ; 'x' ; '-' ]
@@ -258,7 +278,7 @@ module TestSelectRuntime =
 
     /// The version `SelectRuntime` picks, as the string it was installed under, so that a prerelease
     /// label survives the comparison.
-    let private selectVersion (options : RuntimeOptions) (env : DotnetEnvironmentInfo) : string option =
+    let private selectVersion (options : byte[]) (env : DotnetEnvironmentInfo) : string option =
         let selection = DotnetRuntime.SelectRuntime (options, env)
 
         selection.[frameworkName]
@@ -386,11 +406,12 @@ module TestSelectRuntime =
 
     /// A version the host could not parse in the app's own runtimeconfig is the app's bug, and
     /// silently treating it as "no constraint" -- which is what hostfxr's release builds do, since it
-    /// ignores the result of the parse -- would pick an arbitrary runtime.
+    /// ignores the result of the parse -- would pick an arbitrary runtime. So it is refused as a
+    /// setting which is not modelled, as `ResolveFrameworksForDll` refuses it.
     [<Test>]
     let ``an unparseable requested version is rejected`` () =
         let exn =
-            Assert.Throws<FormatException> (fun () ->
+            Assert.Throws<NotSupportedException> (fun () ->
                 installed [ "9.0.5" ]
                 |> selectVersion (requesting RollForward.Minor "9.0")
                 |> ignore
@@ -398,6 +419,17 @@ module TestSelectRuntime =
 
         exn.Message |> shouldContainText frameworkName
         exn.Message |> shouldContainText "9.0"
+
+    /// hostfxr 7 and 8 accept the escape of a lone low surrogate, and hostfxr 9 on refuse it, so which of them is
+    /// installed decides whether the runtimeconfig is read at all; that is not modelled.
+    [<Test>]
+    let ``a runtimeconfig the generations of hostfxr read differently is refused`` () =
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}, "configProperties": {"P": "\udc00"}}}"""
+            |> Text.Encoding.UTF8.GetBytes
+
+        Assert.Throws<NotSupportedException> (fun () -> installed [ "9.0.5" ] |> selectVersion config |> ignore)
+        |> ignore
 
     /// All six policies over one environment, so that the compatibility range each of them selects is
     /// pinned in one place. The requested version is installed here, which is the case in which the

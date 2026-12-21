@@ -16,7 +16,6 @@
     <Compile Include="TestHostJson.fs" />
     <Compile Include="TestResolveFrameworks.fs" />
     <Compile Include="TestConfigProperties.fs" />
-    <Compile Include="TestRuntimeConfigParse.fs"/>
     <Compile Include="TestSurface.fs"/>
     <Compile Include="TestDotnetEnvironmentInfo.fs"/>
     <Compile Include="TestHostFxrCallback.fs"/>
