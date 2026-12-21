@@ -144,10 +144,30 @@ internal static class RuntimeOptionsWalk
             case (OptionsWalk.Invalid, OptionsWalk.Invalid):
             case (OptionsWalk.Undefined, OptionsWalk.Undefined):
                 return current;
+            case (OptionsWalk.Read oldRead, OptionsWalk.Read currentRead):
+                return new OptionsWalk.Unknowable(
+                    $"hostfxr 7 to 9 and hostfxr 10 on both read these runtimeOptions, but are left holding different ones ({Differences(oldRead.Options, currentRead.Options)}): a runtimeconfig.dev.json which one generation reads further than the other leaves them at different places for the runtimeconfig.json.");
             default:
                 return new OptionsWalk.Unknowable(
                     $"hostfxr 7 to 9 and hostfxr 10 on read these runtimeOptions differently: to hostfxr 7 to 9 {Describe(old)}, and to hostfxr 10 on {Describe(current)}.");
         }
+    }
+
+    /// <summary>What differs between <paramref name="old" /> and <paramref name="current" />, as a phrase.</summary>
+    private static string Differences(RuntimeOptions old, RuntimeOptions current)
+    {
+        var differences = new List<string>();
+        if (old.ConfigProperties.Count != current.ConfigProperties.Count) differences.Add("the configProperties read");
+        if (old.RollForward != current.RollForward || old.SetsLegacyRollForward != current.SetsLegacyRollForward ||
+            old.Specified != current.Specified)
+            differences.Add("the roll-forward settings");
+        if (!Equals(old.Tfm, current.Tfm)) differences.Add("the tfm");
+        if (old.IsFrameworkDependent != current.IsFrameworkDependent || !old.Frameworks.SequenceEqual(current.Frameworks))
+            differences.Add(
+                $"the framework references: hostfxr 7 to 9 hold [{string.Join(", ", old.Frameworks.Select(f => $"'{f.Name}' '{f.Version}'"))}], and hostfxr 10 on [{string.Join(", ", current.Frameworks.Select(f => $"'{f.Name}' '{f.Version}'"))}]");
+        if (!old.IncludedFrameworks.SequenceEqual(current.IncludedFrameworks))
+            differences.Add("the included frameworks");
+        return string.Join("; ", differences);
     }
 
     private static string Describe(OptionsWalk walk)

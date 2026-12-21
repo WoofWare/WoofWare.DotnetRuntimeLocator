@@ -492,6 +492,16 @@ module TestConfigProperties =
         | NotReproducible _ -> ()
         | other -> failwith $"expected NotReproducible, but got %A{other}"
 
+    /// hostfxr 7 to 9 keep a reference with no version; hostfxr 10 on fail the runtimeconfig.dev.json there, which is
+    /// ignored, so both go on to read the runtimeconfig.json holding different references.
+    [<Test>]
+    let ``where the generations end up holding different options, the reason says which`` () =
+        match readPair (Some (document "{}")) (Some """{ "runtimeOptions": { "framework": { "name": "A" } } }""") with
+        | NotReproducible reason ->
+            reason |> shouldContainText "both read"
+            reason |> shouldContainText "'A'"
+        | other -> failwith $"expected NotReproducible, but got %A{other}"
+
     [<Test>]
     let ``a runtimeconfig.dev.json which the host may or may not read is not reproduced`` () =
         // Unfinished at what may be a page boundary for some host: see HostJson.
@@ -1148,6 +1158,14 @@ module TestConfigProperties =
     /// `StatusCode::LibHostDuplicateProperty`.
     let private duplicateProperty = 0xA1
 
+    /// The code the host exits with when it finds no framework to satisfy a reference: the low byte of
+    /// `StatusCode::FrameworkMissingFailure`.
+    let private frameworkMissing = 0x96
+
+    /// The code the host exits with when it finds no hostpolicy to load (as for a framework-dependent application
+    /// which names no framework): the low byte of `StatusCode::CoreHostLibMissingFailure`.
+    let private hostLibMissing = 0x83
+
     /// The spellings of the SetAppPaths switch in `properties`, with which hostpolicy may put `APP_PATHS` in the
     /// property bag itself.
     let private mayAddAppPaths (properties : Map<string, string>) : bool =
@@ -1171,8 +1189,9 @@ module TestConfigProperties =
             p = bag
         | Properties _, Error code -> code <> invalidConfigFile && code <> duplicateProperty
         // hostpolicy looks for a duplicate property only once hostfxr has found the frameworks and loaded it, so a
-        // host which fails before then (not finding a framework, say) exits with something else.
-        | HostWouldReject reason, Error code when reason.Contains "LibHostDuplicateProperty" -> true
+        // host which fails before then exits with `FrameworkMissingFailure` or `CoreHostLibMissingFailure`.
+        | HostWouldReject reason, Error code when reason.Contains "LibHostDuplicateProperty" ->
+            code = duplicateProperty || code = frameworkMissing || code = hostLibMissing
         | HostWouldReject _, Error code -> code = invalidConfigFile
         | HostWouldReject _, Ok _ -> false
         | NotReproducible _, _ -> true
