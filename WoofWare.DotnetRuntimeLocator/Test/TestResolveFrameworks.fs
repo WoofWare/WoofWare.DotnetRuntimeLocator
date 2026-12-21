@@ -1592,6 +1592,52 @@ module TestResolveFrameworks =
 
         ours |> shouldEqual expected
 
+    /// `RuntimeConfigPathForDll` names the file `SelectForDll` reads, so it too follows a symbolic link to the DLL.
+    [<Test>]
+    let ``RuntimeConfigPathForDll follows a symbolic link to the DLL`` () =
+        use target = new TempDir ()
+        let dll = Path.Combine (target.Path, "real.dll")
+        File.WriteAllText (dll, "not an assembly")
+        use elsewhere = new TempDir ()
+        let link = Path.Combine (elsewhere.Path, "alias.dll")
+        File.CreateSymbolicLink (link, dll) |> ignore<FileSystemInfo>
+
+        DotnetRuntime.RuntimeConfigPathForDll link
+        |> canonical
+        |> shouldEqual (Path.Combine (target.Path, "real.runtimeconfig.json"))
+
+    /// The application's runtimeconfig.json is read once: from a FIFO, a second read would wait for a second writer.
+    [<Test>]
+    let ``the application's runtimeconfig is read once`` () =
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        let fifo = Path.Combine (dir.Path, "app.runtimeconfig.json")
+
+        use mkfifo = Process.Start ("mkfifo", [ fifo ])
+        mkfifo.WaitForExit ()
+        mkfifo.ExitCode |> shouldEqual 0
+
+        let write () =
+            Threading.Tasks.Task.Run (fun () -> File.WriteAllText (fifo, netCoreReference))
+
+        let writer = write ()
+
+        let selection =
+            Threading.Tasks.Task.Run (fun () ->
+                withHostEnv None None (fun () -> DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer))
+            )
+
+        let finished = selection.Wait (TimeSpan.FromSeconds 30.0)
+
+        if not finished then
+            // Release the second read, so that nothing is left waiting.
+            (write ()).Wait ()
+
+        writer.Wait ()
+        finished |> shouldEqual true
+        selection.Result |> Seq.length |> shouldBeGreaterThan 0
+
     /// The DLL need not exist for `SelectForDll`, and nor need what a symbolic link to it leads to: then the
     /// runtimeconfig is the one beside the path given, named after it.
     [<Test>]

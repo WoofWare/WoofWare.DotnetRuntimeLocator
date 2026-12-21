@@ -156,20 +156,13 @@ public static partial class DotnetRuntime
     private static (string AppDirectory, string ConfigFilePath, HostRuntimeConfig Config) ReadApplicationConfig(
         string dllPath, string caller, bool requireDll)
     {
-        // hostfxr takes the application's realpath, and finds the runtimeconfig beside that, named after it less its
-        // last extension (get_runtime_config_paths_from_app), whatever that extension is. The realpath comes first:
-        // .NET's own file APIs collapse `..` without regard to links.
-        var app = OperatingSystem.IsWindows() ? Path.GetFullPath(dllPath) : RealPath(dllPath);
-        if (app is null || !File.Exists(app))
-        {
-            if (requireDll)
-                throw new FileNotFoundException($"{caller} requires the DLL to exist: {dllPath}", dllPath);
-            app = Path.GetFullPath(dllPath);
-        }
+        var (app, exists) = ApplicationFile(dllPath);
+        if (!exists && requireDll)
+            throw new FileNotFoundException($"{caller} requires the DLL to exist: {dllPath}", dllPath);
 
         var appDirectory = Path.GetDirectoryName(app) ??
                            throw new ArgumentException($"dll path {dllPath} had no parent");
-        var configFilePath = Path.Combine(appDirectory, $"{FileNameWithoutExtension(app)}.runtimeconfig.json");
+        var configFilePath = RuntimeConfigPathOf(app);
 
         // hostfxr's pal::getenv reports an empty variable as unset.
         if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX")))
@@ -184,12 +177,7 @@ public static partial class DotnetRuntime
 
         // hostfxr reads a missing runtimeconfig.json as one naming no frameworks, but this library requires the
         // application's, whatever a runtimeconfig.dev.json beside it says.
-        if (ReadHostJson(configFilePath) is HostJsonFile.Absent)
-            throw new FileNotFoundException(
-                $"{caller} requires the DLL's runtimeconfig.json, which does not exist: {configFilePath}",
-                configFilePath);
-
-        var appConfig = ReadConfigForResolution(configFilePath) switch
+        var appConfig = ReadConfigForResolution(configFilePath, true) switch
         {
             ConfigForResolution.Present present => present.Config,
             ConfigForResolution.Absent => throw new FileNotFoundException(
@@ -219,6 +207,28 @@ public static partial class DotnetRuntime
                 $"The runtimeconfig at {configFilePath} targets '{appConfig.Tfm}', for which hostfxr on Windows may also search the global .NET installations (multi-level lookup), and this library does not model that. Setting DOTNET_MULTILEVEL_LOOKUP=0 turns it off.");
 
         return (appDirectory, configFilePath, appConfig);
+    }
+
+    /// <summary>
+    ///     The application hostfxr launches for <paramref name="dllPath" />: its realpath (except on Windows), and
+    ///     whether it exists. Where it does not, this is the path given, made absolute.
+    /// </summary>
+    /// <exception cref="NotSupportedException">See <see cref="RealPath" />.</exception>
+    private static (string Path, bool Exists) ApplicationFile(string dllPath)
+    {
+        // The realpath comes first: .NET's own file APIs collapse `..` without regard to links.
+        var app = OperatingSystem.IsWindows() ? Path.GetFullPath(dllPath) : RealPath(dllPath);
+        return app is not null && File.Exists(app) ? (app, true) : (Path.GetFullPath(dllPath), false);
+    }
+
+    /// <summary>
+    ///     hostfxr's <c>get_runtime_config_paths_from_app</c>: the runtimeconfig.json of the application at
+    ///     <paramref name="app" /> is beside it, named after it less its last extension, whatever that extension is.
+    /// </summary>
+    private static string RuntimeConfigPathOf(string app)
+    {
+        var directory = Path.GetDirectoryName(app) ?? throw new ArgumentException($"dll path {app} had no parent");
+        return Path.Combine(directory, $"{FileNameWithoutExtension(app)}.runtimeconfig.json");
     }
 
     /// <summary>
@@ -410,9 +420,20 @@ public static partial class DotnetRuntime
     ///     What hostfxr would read from the runtimeconfig at <paramref name="path" />, together with the
     ///     runtimeconfig.dev.json beside it.
     /// </summary>
-    private static ConfigForResolution ReadConfigForResolution(string path)
+    /// <param name="path">The runtimeconfig.json.</param>
+    /// <param name="absentWins">
+    ///     Whether a missing runtimeconfig.json is <see cref="ConfigForResolution.Absent" /> whatever the
+    ///     runtimeconfig.dev.json says. Otherwise the dev file is read as hostfxr reads it, and can make the answer
+    ///     <see cref="ConfigForResolution.Unsupported" />.
+    /// </param>
+    private static ConfigForResolution ReadConfigForResolution(string path, bool absentWins)
     {
         var devPath = path.Substring(0, path.Length - ".json".Length) + ".dev.json";
+
+        // Each file is read once: reading is pure here, so the order of the reads does not matter, only the order in
+        // which their outcomes take effect.
+        var main = ReadHostJson(path);
+        if (absentWins && main is HostJsonFile.Absent) return new ConfigForResolution.Absent();
 
         // hostfxr reads the dev file first, and ignores it if it cannot read or parse it.
         HostString? devTfm = null;
@@ -447,7 +468,7 @@ public static partial class DotnetRuntime
                 break;
         }
 
-        var config = ReadHostJson(path) switch
+        var config = main switch
         {
             // hostfxr's runtime_config_t::ensure_parsed: "Not existing is not an error."
             HostJsonFile.Absent => new ConfigForResolution.Absent(),
@@ -839,7 +860,7 @@ public static partial class DotnetRuntime
             if (!_configs.TryGetValue(installed, out var config))
             {
                 config = ReadConfigForResolution(Path.Combine(installed.Path, installed.Version,
-                    $"{installed.Name}.runtimeconfig.json"));
+                    $"{installed.Name}.runtimeconfig.json"), false);
                 _configs[installed] = config;
             }
 

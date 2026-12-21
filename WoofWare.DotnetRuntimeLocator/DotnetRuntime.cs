@@ -383,13 +383,19 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
-    ///     Given a .NET executable DLL, compute the path at which its runtimeconfig.json sits: the file is named
-    ///     after the DLL and lives beside it. The file is not required to exist, and this method does not check.
+    ///     Given a .NET executable DLL, compute the path at which its runtimeconfig.json sits, as hostfxr finds it: the
+    ///     DLL's symbolic links are resolved (except on Windows), and the file is beside the DLL they lead to, named
+    ///     after it less its extension. This is the file <see cref="SelectForDll" /> and
+    ///     <see cref="ResolveFrameworksForDll" /> read. The runtimeconfig.json is not required to exist, and this method
+    ///     does not check; nor is the DLL, and where it does not exist, the path given is used as it is.
     /// </summary>
     /// <param name="dllPath">Path to an OutputType=Exe .dll file.</param>
     /// <returns>The absolute path at which the runtimeconfig.json for <paramref name="dllPath" /> would sit.</returns>
     /// <exception cref="ArgumentException">
     ///     <paramref name="dllPath" /> does not end in ".dll", or names no parent directory.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    ///     <paramref name="dllPath" /> runs through more symbolic links than the lowest platform's realpath follows.
     /// </exception>
     public static string RuntimeConfigPathForDll(string dllPath)
     {
@@ -397,11 +403,7 @@ public static partial class DotnetRuntime
             throw new ArgumentException(
                 $"RuntimeConfigPathForDll requires the input DLL to have the extension '.dll'; provided: {dllPath}");
 
-        var dll = new FileInfo(dllPath);
-        var dllParentDir = dll.Directory ?? throw new ArgumentException($"dll path {dllPath} had no parent");
-        var name = dll.Name.Substring(0, dll.Name.Length - ".dll".Length);
-
-        return Path.Combine(dllParentDir.FullName, $"{name}.runtimeconfig.json");
+        return RuntimeConfigPathOf(ApplicationFile(dllPath).Path);
     }
 
     /// <summary>
