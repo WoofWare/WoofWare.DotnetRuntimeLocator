@@ -270,6 +270,114 @@ module TestConfigProperties =
         |> shouldEqual (Map.ofList [ "startup_hooks", "a" ])
 
     // ------------------------------------------------------------------
+    // The names the host sets itself.
+    // ------------------------------------------------------------------
+
+    /// The names hostpolicy 7 to 11 put in the property bag before the runtimeconfig's properties, so that
+    /// `coreclr_property_bag_t::add` fails for a runtimeconfig.json which sets one, and the host exits with
+    /// `LibHostDuplicateProperty`.
+    let private hostOwnedNames =
+        [
+            "TRUSTED_PLATFORM_ASSEMBLIES"
+            "NATIVE_DLL_SEARCH_DIRECTORIES"
+            "PLATFORM_RESOURCE_ROOTS"
+            "APP_CONTEXT_BASE_DIRECTORY"
+            "APP_CONTEXT_DEPS_FILES"
+            "FX_DEPS_FILE"
+            "PROBING_DIRECTORIES"
+            "RUNTIME_IDENTIFIER"
+        ]
+
+    /// The switch which makes hostpolicy set `APP_PATHS` itself.
+    let private setAppPaths = "Microsoft.NETCore.DotNetHostPolicy.SetAppPaths"
+
+    [<Test>]
+    let ``a property the hosting layer owns is refused`` () =
+        for name in hostOwnedNames do
+            rejected (document $"{{ \"%s{name}\": \"forged\" }}") |> shouldContainText name
+
+    [<Test>]
+    let ``the hosting layer's names are compared case-sensitively, as the host compares them`` () =
+        readOk (document """{ "trusted_platform_assemblies": "not the real one" }""")
+        |> shouldEqual (Map.ofList [ "trusted_platform_assemblies", "not the real one" ])
+
+    [<Test>]
+    let ``a name the hosting layer owns is cut short at a NUL like any other`` () =
+        rejected (document "{ \"FX_DEPS_FILE\\u0000x\": \"forged\" }")
+        |> shouldContainText "FX_DEPS_FILE"
+
+    /// hostpolicy refuses the file before the runtime sees any property, so what the runtime would have made of the
+    /// rest does not matter.
+    [<Test>]
+    let ``a name the hosting layer owns is refused whatever else is not reproduced`` () =
+        rejected (
+            document
+                """{ "STARTUP_HOOKS": "h", "P": 1.5, "APP_PATHS": "/a", "TRUSTED_PLATFORM_ASSEMBLIES": "forged" }"""
+        )
+        |> shouldContainText "TRUSTED_PLATFORM_ASSEMBLIES"
+
+    /// hostpolicy 8 on add `HOST_RUNTIME_CONTRACT` after the runtimeconfig's properties, and refuse a file which sets
+    /// it; hostpolicy 7 hands it to the runtime.
+    [<Test>]
+    let ``HOST_RUNTIME_CONTRACT is not reproduced, as hostpolicy 7 takes it and later ones refuse it`` () =
+        notReproducible (document """{ "HOST_RUNTIME_CONTRACT": "0x1" }""")
+        |> shouldContainText "HOST_RUNTIME_CONTRACT"
+
+    /// hostpolicy reads the switch, by a case-insensitive name, from the property bag, so from what the value is
+    /// written out as; asked for, it adds `APP_PATHS` after the runtimeconfig's properties, and refuses a file which
+    /// sets `APP_PATHS` too. Otherwise `APP_PATHS` is the runtimeconfig's, which is not reproduced.
+    [<TestCase("\"true\"", "HostWouldReject")>]
+    [<TestCase("\"TRUE\"", "HostWouldReject")>]
+    [<TestCase("true", "HostWouldReject")>]
+    [<TestCase("\"true\\u0000 and more\"", "HostWouldReject")>]
+    [<TestCase("\"false\"", "NotReproducible")>]
+    [<TestCase("false", "NotReproducible")>]
+    [<TestCase("\"yes\"", "NotReproducible")>]
+    [<TestCase("\" true\"", "NotReproducible")>]
+    [<TestCase("1", "NotReproducible")>]
+    [<TestCase("[true]", "NotReproducible")>]
+    let ``APP_PATHS is the hosting layer's only where SetAppPaths asks for it`` (value : string, expected : string) =
+        for name in
+            [
+                setAppPaths
+                setAppPaths.ToLowerInvariant ()
+                setAppPaths.ToUpperInvariant ()
+            ] do
+            let file = document $"{{ \"APP_PATHS\": \"/a\", \"%s{name}\": %s{value} }}"
+
+            match read (utf8 file), expected with
+            | HostWouldReject reason, "HostWouldReject" -> reason |> shouldContainText "APP_PATHS"
+            | NotReproducible reason, "NotReproducible" -> reason |> shouldContainText "APP_PATHS"
+            | other, _ -> failwith $"for %s{name}, expected %s{expected}, but got %A{other}"
+
+    [<Test>]
+    let ``SetAppPaths without APP_PATHS is an ordinary property`` () =
+        readOk (document $"{{ \"%s{setAppPaths}\": \"true\" }}")
+        |> shouldEqual (Map.ofList [ setAppPaths, "true" ])
+
+    /// hostpolicy visits the properties in the order of a hash table, and the last spelling of the switch it visits
+    /// decides; hostfxr 11 keeps the first of a name and hostfxr 7 to 10 the last.
+    [<Test>]
+    let ``where whether SetAppPaths asks depends on the host, APP_PATHS is not reproduced`` () =
+        let spellings =
+            $"{{ \"APP_PATHS\": \"/a\", \"%s{setAppPaths}\": \"true\", \"%s{setAppPaths.ToLowerInvariant ()}\": \"false\" }}"
+
+        notReproducible (document spellings) |> shouldContainText "APP_PATHS"
+
+        for first, last in [ "true", "false" ; "false", "true" ] do
+            let generations =
+                $"{{ \"APP_PATHS\": \"/a\", \"%s{setAppPaths}\": \"%s{first}\", \"%s{setAppPaths}\": \"%s{last}\" }}"
+
+            notReproducible (document generations) |> shouldContainText "APP_PATHS"
+
+    [<Test>]
+    let ``SetAppPaths asked for in every spelling makes APP_PATHS the hosting layer's`` () =
+        let file =
+            $"{{ \"APP_PATHS\": \"/a\", \"%s{setAppPaths}\": \"true\", \"%s{setAppPaths.ToLowerInvariant ()}\": true }}"
+
+        rejected (document file) |> shouldContainText "APP_PATHS"
+
+    // ------------------------------------------------------------------
     // The file around the properties.
     // ------------------------------------------------------------------
 
@@ -893,14 +1001,33 @@ module TestConfigProperties =
     /// `StatusCode::InvalidConfigFile`.
     let private invalidConfigFile = 0x93
 
+    /// The code the host exits with when the runtimeconfig.json sets a property the host sets itself: the low byte of
+    /// `StatusCode::LibHostDuplicateProperty`.
+    let private duplicateProperty = 0xA1
+
+    /// The spellings of the SetAppPaths switch in `properties`, with which hostpolicy may put `APP_PATHS` in the
+    /// property bag itself.
+    let private mayAddAppPaths (properties : Map<string, string>) : bool =
+        not (properties.ContainsKey "APP_PATHS")
+        && properties.Keys
+           |> Seq.exists (fun name -> String.Equals (name, setAppPaths, StringComparison.OrdinalIgnoreCase))
+
     /// Whether what a real host did with a file agrees with what `Parse` says: the properties, where it launched the
     /// probe; a refusal of the file, where it exits with `invalidConfigFile`; and, where `Parse` says the properties,
     /// a failure other than a refusal of the file, such as not finding a framework, which `Parse` does not speak to.
     let private agreesWithHost (ours : Read) (theirs : Result<Launched, int>) : bool =
         match ours, theirs with
-        | Properties p, Ok launched -> p = launched.Bag
-        | Properties _, Error code -> code <> invalidConfigFile
-        | HostWouldReject _, Error code -> code = invalidConfigFile
+        | Properties p, Ok launched ->
+            // Asked to by the runtimeconfig, the host sets APP_PATHS itself, which is not the runtimeconfig's.
+            let bag =
+                if mayAddAppPaths p then
+                    launched.Bag.Remove "APP_PATHS"
+                else
+                    launched.Bag
+
+            p = bag
+        | Properties _, Error code -> code <> invalidConfigFile && code <> duplicateProperty
+        | HostWouldReject _, Error code -> code = invalidConfigFile || code = duplicateProperty
         | HostWouldReject _, Ok _ -> false
         | NotReproducible _, _ -> true
 
@@ -1184,3 +1311,137 @@ module TestConfigProperties =
             | _ -> false
         )
         |> shouldBeGreaterThan 5
+
+    // ------------------------------------------------------------------
+    // The names the host sets itself, against the real hosts.
+    // ------------------------------------------------------------------
+
+    /// Each refusal and non-refusal above is what every real host does: it exits with `LibHostDuplicateProperty`
+    /// exactly where `Parse` says the host refuses the file.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts refuse a name they own exactly where Parse says they do`` () =
+        let cases =
+            [
+                for name in hostOwnedNames do
+                    yield $"{{ \"%s{name}\": \"forged\" }}", true
+
+                yield "{ \"FX_DEPS_FILE\\u0000x\": \"forged\" }", true
+                yield """{ "trusted_platform_assemblies": "not the real one" }""", false
+
+                for value, refused in
+                    [
+                        "\"true\"", true
+                        "\"TRUE\"", true
+                        "true", true
+                        "\"true\\u0000x\"", true
+                        "\"false\"", false
+                        "\" true\"", false
+                        "1", false
+                    ] do
+                    yield $"{{ \"APP_PATHS\": \"/a\", \"%s{setAppPaths.ToLowerInvariant ()}\": %s{value} }}", refused
+
+                yield $"{{ \"%s{setAppPaths}\": \"true\" }}", false
+            ]
+
+        for body, refused in cases do
+            let file = utf8 (document body)
+
+            let ours =
+                match ConfigProperties.Parse (file, null, HostPlatform.Unix, pageSize) |> ofResult with
+                | HostWouldReject _ -> true
+                | _ -> false
+
+            ours |> shouldEqual refused
+
+            for host in probeHosts.Force () do
+                let theirs = launchOrExit host.Muxer [] file = Error duplicateProperty
+
+                if theirs <> refused then
+                    failwith $"for %s{body}, hostfxr %s{host.HostFxrVersion} refused it: %b{theirs}; Parse: %b{ours}"
+
+    /// The reason `HOST_RUNTIME_CONTRACT` is not reproduced: the hosts here, all 8 or later, refuse it. (hostpolicy 7,
+    /// which adds no such property, cannot run the probe.)
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts from 8 refuse HOST_RUNTIME_CONTRACT`` () =
+        let file = utf8 (document """{ "HOST_RUNTIME_CONTRACT": "0x1" }""")
+
+        for host in probeHosts.Force () do
+            (host.HostFxrVersion, launchOrExit host.Muxer [] file)
+            |> shouldEqual (host.HostFxrVersion, Error duplicateProperty)
+
+    /// Over generated `configProperties` drawing on the names the host sets itself, the switch, and its spellings, every
+    /// real host refuses the file exactly where `Parse` says it does, or puts in the property bag what `Parse` says.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts refuse the names they own exactly where Parse says they do`` () =
+        let hosts = probeHosts.Force ()
+
+        let genMember : Gen<string * string> =
+            Gen.frequency
+                [
+                    6, Gen.elements [ "\"P\"", "\"v\"" ; "\"Q\"", "1" ; "\"trusted_platform_assemblies\"", "\"x\"" ]
+                    2,
+                    Gen.elements hostOwnedNames
+                    |> Gen.map (fun name -> $"\"%s{name}\"", "\"forged\"")
+                    3, Gen.constant ("\"APP_PATHS\"", "\"/a\"")
+                    4,
+                    Gen.zip
+                        (Gen.elements
+                            [
+                                setAppPaths
+                                setAppPaths.ToLowerInvariant ()
+                                setAppPaths.ToUpperInvariant ()
+                            ])
+                        (Gen.elements [ "\"true\"" ; "true" ; "\"TRUE\"" ; "\"false\"" ; "1" ])
+                    |> Gen.map (fun (name, value) -> $"\"%s{name}\"", value)
+                ]
+
+        let documents =
+            Gen.listOf genMember
+            |> Gen.map (fun members ->
+                members
+                |> List.map (fun (name, value) -> name + ": " + value)
+                |> String.concat ", "
+                |> fun body -> utf8 (document ("{ " + body + " }"))
+            )
+            // A fixed seed, so that the guards below hold or fail the same way each run.
+            |> Gen.sampleWithSeed (Rnd (20261222UL, 0x9E3779B97F4A7C15UL)) 6 50
+
+        let outcomes =
+            documents
+            |> Array.Parallel.map (fun file ->
+                let ours = readAs HostPlatform.Unix file
+
+                let hosts =
+                    match ours with
+                    | NotReproducible _ -> []
+                    | _ -> hosts
+
+                for host in hosts do
+                    let theirs = launchOrExit host.Muxer [] file
+
+                    if not (agreesWithHost ours theirs) then
+                        failwith
+                            $"for the document\n%s{Text.Encoding.UTF8.GetString file}\nhostfxr %s{host.HostFxrVersion} gave %A{theirs} and Parse %A{ours}"
+
+                ours
+            )
+
+        let count predicate =
+            outcomes |> Seq.filter predicate |> Seq.length
+
+        count (
+            function
+            | Properties p -> not p.IsEmpty
+            | _ -> false
+        )
+        |> shouldBeGreaterThan 5
+
+        count (
+            function
+            | HostWouldReject _ -> true
+            | _ -> false
+        )
+        |> shouldBeGreaterThan 10
