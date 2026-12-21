@@ -240,8 +240,11 @@ public static partial class DotnetRuntime
         var absolute = Path.IsPathRooted(dllPath) ? dllPath : Path.Combine(Environment.CurrentDirectory, dllPath);
         var name = absolute.Substring(absolute.LastIndexOf('/') + 1);
         var directory = absolute.Substring(0, absolute.LastIndexOf('/') + 1);
+        // RealPath does not ask whether the last component exists, and a directory which does not exist has no realpath.
         var realDirectory = RealPath(directory);
-        return (realDirectory is null ? Path.GetFullPath(dllPath) : Path.Combine(realDirectory, name), false);
+        return realDirectory is not null && Directory.Exists(realDirectory)
+            ? (Path.Combine(realDirectory, name), false)
+            : (Path.GetFullPath(dllPath), false);
     }
 
     /// <summary>

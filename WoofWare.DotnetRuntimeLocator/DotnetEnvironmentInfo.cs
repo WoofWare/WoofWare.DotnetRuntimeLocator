@@ -245,19 +245,20 @@ public record DotnetEnvironmentInfo(
                 }
 
                 // A shell runs the file the kernel resolves the entry to, with a `..` after a link stepping up from
-                // where the link leads; File.Exists would collapse the `..` first. An entry which leads nowhere, or
-                // through more links than realpath follows everywhere, is passed over, as the shell passes it over.
-                string? real;
-                try
-                {
-                    real = DotnetRuntime.RealPath(dotnet);
-                }
-                catch (NotSupportedException)
-                {
-                    continue;
-                }
+                // where the link leads; File.Exists would collapse the `..` first. An entry which leads nowhere is passed
+                // over, as the shell passes it over; one through more links than realpath follows on every platform is
+                // refused by RealPath, since whether it leads anywhere depends on the platform.
+                var real = DotnetRuntime.RealPath(dotnet);
+                if (real is null || !File.Exists(real)) continue;
 
-                if (real is not null && File.Exists(real)) return real;
+                // The shell also passes over a file it may not execute. Whether this process may is decided by which of
+                // the owner, group and other bits apply to it, which .NET does not say; a file with no execute bit at
+                // all is not executable by anyone but root.
+                const UnixFileMode anyExecute =
+                    UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+                if ((File.GetUnixFileMode(real) & anyExecute) == 0) continue;
+
+                return real;
             }
         }
 
