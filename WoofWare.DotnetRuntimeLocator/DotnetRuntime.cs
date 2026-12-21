@@ -410,10 +410,12 @@ public static partial class DotnetRuntime
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         The runtimeconfig.json is read as <see cref="ResolveFrameworksForDll" /> reads it, which is as hostfxr
-    ///         reads it, together with any runtimeconfig.dev.json beside it: property names are case-sensitive, the
+    ///         The application is read as <see cref="ResolveFrameworksForDll" /> reads it, which is as hostfxr reads
+    ///         it: a symbolic link to the DLL is followed (except on Windows), and the runtimeconfig.json beside the file
+    ///         it leads to is read together with any runtimeconfig.dev.json there. Property names are case-sensitive, the
     ///         first of two equal names counts, comments are allowed, and a runtimeconfig which hostfxr refuses is
-    ///         refused. A runtimeconfig which names no framework with <c>framework</c> or <c>frameworks</c> (a
+    ///         refused. The settings which <see cref="ResolveFrameworksForDll" /> refuses as not modelled are refused
+    ///         here too. Unlike there, the DLL itself need not exist. A runtimeconfig which names no framework with <c>framework</c> or <c>frameworks</c> (a
     ///         self-contained application's, say, or one whose <c>runtimeOptions</c> is null) selects no framework.
     ///     </para>
     ///     <para>
@@ -439,8 +441,8 @@ public static partial class DotnetRuntime
     ///     hostfxr would refuse the runtimeconfig.json as invalid, or DOTNET_ROLL_FORWARD is not a policy name.
     /// </exception>
     /// <exception cref="NotSupportedException">
-    ///     The runtimeconfig.json, or a runtimeconfig.dev.json beside it, holds a setting which
-    ///     <see cref="ResolveFrameworksForDll" /> does not model, or one on which hostfxr's behaviour is undefined.
+    ///     A setting which <see cref="ResolveFrameworksForDll" /> does not model is in effect, in the runtimeconfig
+    ///     files or the environment; or the runtimeconfig holds one on which hostfxr's behaviour is undefined.
     /// </exception>
     public static IReadOnlyList<string> SelectForDll(string dllPath, string? dotnet = null)
     {
@@ -451,8 +453,7 @@ public static partial class DotnetRuntime
         var dll = new FileInfo(dllPath);
         var dllParentDir = dll.Directory ?? throw new ArgumentException($"dll path {dllPath} had no parent");
 
-        var configFilePath = RuntimeConfigPathForDll(dllPath);
-        var references = ReferencesToSelect(ReadConfigForResolution(configFilePath), configFilePath);
+        var references = ReadApplicationConfig(dllPath, nameof(SelectForDll), false).Config.References;
 
         var availableRuntimes = dotnet == null
             ? DotnetEnvironmentInfo.Get()

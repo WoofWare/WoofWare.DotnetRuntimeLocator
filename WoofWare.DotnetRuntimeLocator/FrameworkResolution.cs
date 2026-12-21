@@ -112,12 +112,57 @@ public static partial class DotnetRuntime
         // Validates the extension of the path the caller gave.
         RuntimeConfigPathForDll(dllPath);
 
+        var (configFilePath, appConfig) = ReadApplicationConfig(dllPath, nameof(ResolveFrameworksForDll), true);
+
+        // fx_muxer.cpp resolves frameworks only for a framework-dependent application: one whose runtimeconfig has a
+        // `framework` or `frameworks` property, even an empty one.
+        if (!appConfig.IsFrameworkDependent) return [];
+
+        // The muxer at this path finds its root from its own realpath, and .NET's FileInfo would collapse a `..`
+        // without regard to links, inventorying some other directory. A path found rather than given is no different.
+        var dotnetPath = dotnet ?? DotnetEnvironmentInfo.DefaultDotnetExePath();
+        DotnetEnvironmentInfo env;
+        if (dotnetPath == null)
+        {
+            // No `dotnet` found: as DotnetEnvironmentInfo.Get does, let hostfxr decide.
+            env = DotnetEnvironmentInfo.GetSpecific(null);
+        }
+        else
+        {
+            var muxer = OperatingSystem.IsWindows() ? dotnetPath : RealPath(dotnetPath);
+            if (muxer is null || !File.Exists(muxer))
+                throw new FileNotFoundException($"The dotnet executable does not exist: {dotnetPath}", dotnetPath);
+            env = DotnetEnvironmentInfo.GetSpecific(new FileInfo(muxer));
+        }
+
+        return new FrameworkWalk(env, configFilePath).Resolve(appConfig.References);
+    }
+
+    /// <summary>
+    ///     The runtimeconfig of the application at <paramref name="dllPath" />, with any runtimeconfig.dev.json beside
+    ///     it, as hostfxr reads them when it launches the application; refusing as
+    ///     <see cref="ResolveFrameworksForDll" /> documents, up to the installation, which this does not look at.
+    /// </summary>
+    /// <param name="dllPath">The application, whose extension the caller has checked.</param>
+    /// <param name="caller">The public method asking, which the exceptions name.</param>
+    /// <param name="requireDll">
+    ///     Whether the DLL must exist. Where it need not and does not, the runtimeconfig is looked for beside the path
+    ///     given, named after it.
+    /// </param>
+    /// <returns>The path of the runtimeconfig.json, and what hostfxr reads from it.</returns>
+    private static (string ConfigFilePath, HostRuntimeConfig Config) ReadApplicationConfig(string dllPath,
+        string caller, bool requireDll)
+    {
         // hostfxr takes the application's realpath, and finds the runtimeconfig beside that, named after it less its
         // last extension (get_runtime_config_paths_from_app), whatever that extension is. The realpath comes first:
         // .NET's own file APIs collapse `..` without regard to links.
         var app = OperatingSystem.IsWindows() ? Path.GetFullPath(dllPath) : RealPath(dllPath);
         if (app is null || !File.Exists(app))
-            throw new FileNotFoundException($"ResolveFrameworksForDll requires the DLL to exist: {dllPath}", dllPath);
+        {
+            if (requireDll)
+                throw new FileNotFoundException($"{caller} requires the DLL to exist: {dllPath}", dllPath);
+            app ??= Path.GetFullPath(dllPath);
+        }
 
         var appDirectory = Path.GetDirectoryName(app) ??
                            throw new ArgumentException($"dll path {dllPath} had no parent");
@@ -138,18 +183,17 @@ public static partial class DotnetRuntime
         {
             ConfigForResolution.Present present => present.Config,
             ConfigForResolution.Absent => throw new FileNotFoundException(
-                $"ResolveFrameworksForDll requires the DLL's runtimeconfig.json, which does not exist: {configFilePath}",
+                $"{caller} requires the DLL's runtimeconfig.json, which does not exist: {configFilePath}",
                 configFilePath),
             ConfigForResolution.Invalid invalid => throw new InvalidDataException(invalid.Reason),
             ConfigForResolution.Unsupported unsupported => throw new NotSupportedException(unsupported.Reason),
             var other => throw new InvalidOperationException($"unrecognised config outcome {other}")
         };
 
-        // fx_muxer.cpp resolves frameworks only for a framework-dependent application: one whose runtimeconfig has a
-        // `framework` or `frameworks` property, even an empty one.
-        if (!appConfig.IsFrameworkDependent) return [];
+        // fx_muxer.cpp reads a major version from the tfm only for a framework-dependent application, when it resolves
+        // the application's frameworks.
+        if (!appConfig.IsFrameworkDependent) return (configFilePath, appConfig);
 
-        // Only now, resolving the application's frameworks, does hostfxr read a major version from its tfm.
         // An unsigned long is 32 bits on Windows, and elsewhere as wide as the host, which this library does not know.
         var tfmUnits = appConfig.Tfm is null ? [] : TfmUnits(appConfig.Tfm);
         var tfmMajor = CompatMajorVersion(tfmUnits, OperatingSystem.IsWindows() ? 32 : 64);
@@ -164,24 +208,7 @@ public static partial class DotnetRuntime
             throw new NotSupportedException(
                 $"The runtimeconfig at {configFilePath} targets '{appConfig.Tfm}', for which hostfxr on Windows may also search the global .NET installations (multi-level lookup), and this library does not model that. Setting DOTNET_MULTILEVEL_LOOKUP=0 turns it off.");
 
-        // The muxer at this path finds its root from its own realpath, and .NET's FileInfo would collapse a `..`
-        // without regard to links, inventorying some other directory. A path found rather than given is no different.
-        var dotnetPath = dotnet ?? DotnetEnvironmentInfo.DefaultDotnetExePath();
-        DotnetEnvironmentInfo env;
-        if (dotnetPath == null)
-        {
-            // No `dotnet` found: as DotnetEnvironmentInfo.Get does, let hostfxr decide.
-            env = DotnetEnvironmentInfo.GetSpecific(null);
-        }
-        else
-        {
-            var muxer = OperatingSystem.IsWindows() ? dotnetPath : RealPath(dotnetPath);
-            if (muxer is null || !File.Exists(muxer))
-                throw new FileNotFoundException($"The dotnet executable does not exist: {dotnetPath}", dotnetPath);
-            env = DotnetEnvironmentInfo.GetSpecific(new FileInfo(muxer));
-        }
-
-        return new FrameworkWalk(env, configFilePath).Resolve(appConfig.References);
+        return (configFilePath, appConfig);
     }
 
     /// <summary>
@@ -377,6 +404,10 @@ public static partial class DotnetRuntime
     {
         var devPath = path.Substring(0, path.Length - ".json".Length) + ".dev.json";
 
+        // There is nothing for the dev file to add to a runtimeconfig.json which does not exist.
+        var main = ReadHostJson(path);
+        if (main is HostJsonFile.Absent) return new ConfigForResolution.Absent();
+
         // hostfxr reads the dev file first, and ignores it if it cannot read or parse it.
         HostString? devTfm = null;
         switch (ReadHostJson(devPath))
@@ -410,7 +441,7 @@ public static partial class DotnetRuntime
                 break;
         }
 
-        var config = ReadHostJson(path) switch
+        var config = main switch
         {
             // hostfxr's runtime_config_t::ensure_parsed: "Not existing is not an error."
             HostJsonFile.Absent => new ConfigForResolution.Absent(),

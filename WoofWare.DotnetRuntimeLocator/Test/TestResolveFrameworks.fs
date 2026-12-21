@@ -1540,6 +1540,91 @@ module TestResolveFrameworks =
         |> Seq.length
         |> shouldBeGreaterThan 0
 
+    /// `SelectForDll` reads the application as `ResolveFrameworksForDll` does, from where it finds it to the settings
+    /// it refuses. Each case is a directory holding `app.runtimeconfig.json` and `app.runtimeconfig.dev.json` (each
+    /// absent where "-"), with `DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX` set as given, and states what `SelectForDll`
+    /// does with `app.dll` there: the frameworks it lists, or the exception.
+    [<TestCase("-",
+               """{"runtimeOptions": {"rollForward": "Major"}}""",
+               "-",
+               "FileNotFoundException",
+               TestName = "SelectForDll finds no runtimeconfig.json whatever the dev file says")>]
+    [<TestCase("""{"runtimeOptions": {"rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"tfm": "net18446744073709551616.0"}}""",
+               "-",
+               "NotSupportedException",
+               TestName = "SelectForDll refuses a tfm whose major version overflows hostfxr's stoul")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net18446744073709551616.0", "rollForward": "LatestMajor", "includedFrameworks": []}}""",
+               "-",
+               "-",
+               "",
+               TestName = "SelectForDll reads no tfm of an application which is not framework-dependent")>]
+    [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "-",
+               "2",
+               "NotSupportedException",
+               TestName = "SelectForDll refuses DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX")>]
+    let ``SelectForDll reads the application as ResolveFrameworksForDll does``
+        (config : string, devConfig : string, rollForwardOnNoCandidate : string, expected : string)
+        =
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+
+        for name, contents in [ "app.runtimeconfig.json", config ; "app.runtimeconfig.dev.json", devConfig ] do
+            if contents <> "-" then
+                File.WriteAllText (Path.Combine (dir.Path, name), contents)
+
+        // withHostEnv clears DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX, and restores it afterwards.
+        let ours =
+            withHostEnv
+                None
+                None
+                (fun () ->
+                    if rollForwardOnNoCandidate <> "-" then
+                        Environment.SetEnvironmentVariable (
+                            "DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX",
+                            rollForwardOnNoCandidate
+                        )
+
+                    selectOurs realMuxer appDll
+                )
+
+        ours |> shouldEqual expected
+
+    /// As hostfxr does, `SelectForDll` follows a symbolic link to the DLL, and reads the runtimeconfig files beside
+    /// the file it leads to, named after that file.
+    [<Test>]
+    let ``SelectForDll follows a symbolic link to the DLL`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
+
+        root.PopulateRaw flatMajors (Text.Encoding.UTF8.GetBytes config)
+        use elsewhere = new TempDir ()
+        let link = Path.Combine (elsewhere.Path, "alias.dll")
+        File.CreateSymbolicLink (link, root.AppDll) |> ignore<FileSystemInfo>
+
+        // Beside the link, and so read by neither hostfxr nor SelectForDll.
+        File.WriteAllText (
+            Path.Combine (elsewhere.Path, "alias.runtimeconfig.dev.json"),
+            """{"runtimeOptions": {"rollForward": "LatestMajor"}}"""
+        )
+
+        match runHost root.Muxer link None None with
+        | HostOutcome.Resolved resolved -> hostSelection resolved |> shouldEqual "Microsoft.NETCore.App 9.0.1"
+        | other -> failwith $"expected hostfxr to resolve, got %A{other}"
+
+        let dirs =
+            withHostEnv None None (fun () -> DotnetRuntime.SelectForDll (link, root.Muxer))
+
+        dirs
+        |> Seq.skip 1
+        |> Seq.map (fun dir -> Path.GetFileName (canonical dir))
+        |> List.ofSeq
+        |> shouldEqual [ "9.0.1" ]
+
     /// `SelectForDll` reads the runtimeconfig.dev.json too, as `ResolveFrameworksForDll` does.
     [<Test>]
     let ``SelectForDll refuses a runtimeconfig.dev.json which affects resolution`` () =
