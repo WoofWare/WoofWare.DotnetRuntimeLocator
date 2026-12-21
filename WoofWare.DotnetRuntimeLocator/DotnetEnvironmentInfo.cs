@@ -238,7 +238,26 @@ public record DotnetEnvironmentInfo(
             foreach (var component in path.Split(':'))
             {
                 var dotnet = Path.Combine(component, "dotnet");
-                if (File.Exists(dotnet)) return dotnet;
+                if (OperatingSystem.IsWindows())
+                {
+                    if (File.Exists(dotnet)) return dotnet;
+                    continue;
+                }
+
+                // A shell runs the file the kernel resolves the entry to, with a `..` after a link stepping up from
+                // where the link leads; File.Exists would collapse the `..` first. An entry which leads nowhere, or
+                // through more links than realpath follows everywhere, is passed over, as the shell passes it over.
+                string? real;
+                try
+                {
+                    real = DotnetRuntime.RealPath(dotnet);
+                }
+                catch (NotSupportedException)
+                {
+                    continue;
+                }
+
+                if (real is not null && File.Exists(real)) return real;
             }
         }
 
@@ -260,8 +279,9 @@ public record DotnetEnvironmentInfo(
     }
 
     /// <summary>
-    ///     The path of the `dotnet` executable <see cref="Get" /> uses, spelled as found (FileInfo would collapse a
-    ///     <c>..</c> in it without regard to links), or null if none was found.
+    ///     The path of the `dotnet` executable <see cref="Get" /> uses, spelled as given in
+    ///     WOOFWARE_DOTNET_LOCATOR_DOTNET_EXE (FileInfo would collapse a <c>..</c> in it without regard to links), or as
+    ///     its realpath where it was found on PATH (except on Windows); or null if none was found.
     /// </summary>
     internal static string? DefaultDotnetExePath()
     {

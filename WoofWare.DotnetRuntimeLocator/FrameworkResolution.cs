@@ -274,7 +274,7 @@ public static partial class DotnetRuntime
     ///     The path runs through more links than <see cref="MaxSymlinksBeforeRefusal" />. realpath fails there with
     ///     ELOOP on some platforms and not others.
     /// </exception>
-    private static string? RealPath(string path)
+    internal static string? RealPath(string path)
     {
         var absolute = Path.IsPathRooted(path) ? path : Path.Combine(Environment.CurrentDirectory, path);
 

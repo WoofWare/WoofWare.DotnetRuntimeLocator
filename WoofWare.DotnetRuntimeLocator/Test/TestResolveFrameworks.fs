@@ -1649,6 +1649,48 @@ module TestResolveFrameworks =
         |> List.ofSeq
         |> shouldEqual [ "8.0.1" ]
 
+    /// The `dotnet` on PATH is the one a shell would run: an entry is resolved as the kernel resolves it, a `..` after
+    /// a link stepping up from where the link leads, and an entry which so leads to no `dotnet` is passed over.
+    [<Test>]
+    let ``the dotnet on PATH is found as a shell finds it`` () =
+        use a = new TempDir ()
+        use b = new TempDir ()
+        let sub = Path.Combine (b.Path, "sub")
+        Directory.CreateDirectory sub |> ignore<DirectoryInfo>
+        let link = Path.Combine (a.Path, "link")
+        Directory.CreateSymbolicLink (link, sub) |> ignore<FileSystemInfo>
+        // Lexically `link/..` is `a`, which has a `dotnet`; but it is `b`, which has none.
+        File.CreateSymbolicLink (Path.Combine (a.Path, "dotnet"), Path.Combine (b.Path, "no-such-dotnet"))
+        |> ignore<FileSystemInfo>
+
+        use app = new TempDir ()
+        let appDll = Path.Combine (app.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        File.WriteAllText (Path.Combine (app.Path, "app.runtimeconfig.json"), netCoreReference)
+
+        let upFromLink = Path.Combine (link, "..")
+
+        let settings =
+            [
+                "PATH", Some $"%s{upFromLink}:%s{realRoot}"
+                "WOOFWARE_DOTNET_LOCATOR_DOTNET_EXE", None
+            ]
+
+        let previous =
+            settings
+            |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
+
+        try
+            for name, value in settings do
+                Environment.SetEnvironmentVariable (name, Option.toObj value)
+
+            withHostEnv None None (fun () -> DotnetRuntime.ResolveFrameworksForDll appDll)
+            |> Seq.length
+            |> shouldBeGreaterThan 0
+        finally
+            for name, value in previous do
+                Environment.SetEnvironmentVariable (name, value)
+
     /// An application naming no framework needs no installation to answer for, so `SelectForDll` does not look for
     /// one, as `ResolveFrameworksForDll` does not.
     [<Test>]
