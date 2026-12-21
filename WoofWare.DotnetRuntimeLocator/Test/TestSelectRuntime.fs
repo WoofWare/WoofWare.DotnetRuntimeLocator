@@ -433,6 +433,13 @@ module TestSelectRuntime =
         Assert.Throws<NotSupportedException> (fun () -> installed [ "9.0.5" ] |> selectVersion config |> ignore)
         |> ignore
 
+    /// An empty document is invalid to every hostfxr; on Windows this, not the file's size, is what refuses an empty
+    /// runtimeconfig.
+    [<Test>]
+    let ``an empty runtimeconfig is invalid`` () =
+        Assert.Throws<InvalidDataException> (fun () -> installed [ "9.0.5" ] |> selectVersion [||] |> ignore)
+        |> ignore
+
     /// All six policies over one environment, so that the compatibility range each of them selects is
     /// pinned in one place. The requested version is installed here, which is the case in which the
     /// ranges differ only by how far above it they are willing to look.

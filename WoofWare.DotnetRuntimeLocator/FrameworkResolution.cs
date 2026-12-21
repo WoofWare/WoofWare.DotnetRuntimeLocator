@@ -552,17 +552,19 @@ public static partial class DotnetRuntime
     /// <summary>What hostfxr reads from <paramref name="real" />, which <see cref="LocateHostJson" /> found for <paramref name="path" />.</summary>
     private static HostJsonFile ReadLocatedHostJson(string real, string path)
     {
-        // hostfxr cannot read a file whose size is 0: from 10 it maps the file, and a mapping of length 0 fails;
-        // before 10 it reads as many bytes as the file's size, and finds an empty document (or, for a pipe, no size).
-        // A FIFO is of size 0 until something has it open, so this is also how a FIFO is not opened here: opening one
-        // waits for a writer, and hostfxr reads nothing from it. (A FIFO which something already has open, and has
-        // written to, may not be of size 0; then this reads it, where hostfxr would fail to.)
-        if (new FileInfo(real).Length == 0)
-            return new HostJsonFile.Invalid($"hostfxr cannot read {path}, which is empty (or a FIFO).");
-
         byte[] bytes;
         try
         {
+            // hostfxr cannot read a file whose size is 0: from 10 it maps the file, and a mapping of length 0 fails;
+            // before 10 it reads as many bytes as the file's size, and finds an empty document (or, for a pipe, no
+            // size). On Unix a FIFO is of size 0 until something has it open, so this is how a FIFO is not opened here:
+            // opening one waits for a writer, and hostfxr reads nothing from it. (A FIFO which something already has
+            // open, and has written to, may not be of size 0; then this reads it, where hostfxr would fail to.) On
+            // Windows, where there are no such files, FileInfo gives a symbolic link's own size, not its target's; an
+            // empty file there is an empty document, which ParseHostJson refuses as hostfxr does.
+            if (!OperatingSystem.IsWindows() && new FileInfo(real).Length == 0)
+                return new HostJsonFile.Invalid($"hostfxr cannot read {path}, which is empty (or a FIFO).");
+
             bytes = File.ReadAllBytes(real);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
