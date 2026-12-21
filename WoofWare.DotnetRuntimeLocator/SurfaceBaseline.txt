@@ -1,6 +1,9 @@
 WoofWare.DotnetRuntimeLocator.ConfigProperties inherit obj
+WoofWare.DotnetRuntimeLocator.ConfigProperties.Parse [static method]: System.Byte [] -> WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult
 WoofWare.DotnetRuntimeLocator.ConfigProperties.ToHostString [static method]: System.Text.Json.JsonElement -> string
 WoofWare.DotnetRuntimeLocator.ConfigProperties.ToHostStrings [static method]: System.Collections.Generic.IReadOnlyDictionary<string, System.Text.Json.JsonElement> -> System.Collections.Generic.IReadOnlyDictionary<string, string>
+WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult inherit obj
+WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult.Visit [method]: (System.Func<System.Collections.Generic.IReadOnlyDictionary<string, string>, 'TRet>, System.Func<string, 'TRet>, System.Func<string, 'TRet>) -> 'TRet
 WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo inherit obj, implements WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo System.IEquatable
 WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo..ctor [constructor]: (string, string, string)
 WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo.<Clone>$ [method]: unit -> WoofWare.DotnetRuntimeLocator.DotnetEnvironmentFrameworkInfo

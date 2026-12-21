@@ -12,8 +12,10 @@
     <Compile Include="TestFxVersion.fs" />
     <Compile Include="TestDotnetRuntime.fs" />
     <Compile Include="TestSelectRuntime.fs" />
+    <Compile Include="HostTestSupport.fs" />
     <Compile Include="TestHostJson.fs" />
     <Compile Include="TestResolveFrameworks.fs" />
+    <Compile Include="TestConfigProperties.fs" />
     <Compile Include="TestRuntimeConfigParse.fs"/>
     <Compile Include="TestSurface.fs"/>
     <Compile Include="TestDotnetEnvironmentInfo.fs"/>
@@ -34,6 +36,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\WoofWare.DotnetRuntimeLocator.csproj"/>
+    <!-- Not referenced: TestConfigProperties launches it under each real host, from beside the tests. -->
+    <ProjectReference Include="..\..\HostPropertyProbe\HostPropertyProbe.csproj" ReferenceOutputAssembly="false" OutputItemType="Content" CopyToOutputDirectory="PreserveNewest"/>
   </ItemGroup>
 
 </Project>

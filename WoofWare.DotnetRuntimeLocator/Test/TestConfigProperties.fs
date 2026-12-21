@@ -1,0 +1,860 @@
+namespace WoofWare.DotnetRuntimeLocator.Test
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Text.Json
+open System.Threading
+open FsCheck
+open FsCheck.FSharp
+open FsUnitTyped
+open NUnit.Framework
+open WoofWare.DotnetRuntimeLocator
+open WoofWare.DotnetRuntimeLocator.Test.HostTestSupport
+
+/// `ConfigProperties.Parse`: what the .NET host puts in the runtime's property bag from a runtimeconfig.json's
+/// `configProperties`.
+///
+/// The oracle is the real host. `the real hosts put in the property bag what Parse says they do` launches a probe
+/// application under every installed hostfxr, with a generated runtimeconfig.json beside it, and compares what the
+/// probe finds in its property bag with what `Parse` says. Most expectations written out by hand below were
+/// measured the same way.
+[<TestFixture>]
+module TestConfigProperties =
+
+    let private utf8 (s : string) : byte[] = Text.Encoding.UTF8.GetBytes s
+
+    let private pageSize = 4096
+
+    /// `ConfigPropertiesResult` as an F# value, which compares structurally.
+    type private Read =
+        | Properties of Map<string, string>
+        | HostWouldReject of string
+        | NotReproducible of string
+
+    let private ofResult (result : ConfigPropertiesResult) : Read =
+        result.Visit (
+            (fun properties -> properties |> Seq.map (fun kvp -> kvp.Key, kvp.Value) |> Map.ofSeq |> Properties),
+            (fun reason -> HostWouldReject reason),
+            (fun reason -> NotReproducible reason)
+        )
+
+    let private readAs (platform : HostPlatform) (file : byte[]) : Read =
+        ConfigProperties.Parse (file, platform, pageSize) |> ofResult
+
+    /// What both platforms make of `file`, which must agree.
+    let private read (file : byte[]) : Read =
+        let unix = readAs HostPlatform.Unix file
+        readAs HostPlatform.Windows file |> shouldEqual unix
+        unix
+
+    let private readOk (json : string) : Map<string, string> =
+        match read (utf8 json) with
+        | Properties p -> p
+        | other -> failwith $"expected properties, but got %A{other}"
+
+    let private notReproducible (json : string) : string =
+        match read (utf8 json) with
+        | NotReproducible reason -> reason
+        | other -> failwith $"expected NotReproducible, but got %A{other}"
+
+    let private rejected (json : string) : string =
+        match read (utf8 json) with
+        | HostWouldReject reason -> reason
+        | other -> failwith $"expected HostWouldReject, but got %A{other}"
+
+    /// A runtimeconfig.json as the SDK writes it, with this `configProperties` body. It rolls forward to the latest
+    /// runtime, so that the real hosts can launch it whatever runtime they have.
+    let private document (configProperties : string) : string =
+        $$"""
+        {
+          "runtimeOptions": {
+            "tfm": "net8.0",
+            "rollForward": "LatestMajor",
+            "framework": { "name": "Microsoft.NETCore.App", "version": "8.0.0" },
+            "configProperties": {{configProperties}}
+          }
+        }
+        """
+
+    /// One property, `P`, with this value.
+    let private single (value : string) : string = document $"{{ \"P\": %s{value} }}"
+
+    // ------------------------------------------------------------------
+    // Values, as measured.
+    // ------------------------------------------------------------------
+
+    /// Measured on hostfxr 8, 9, 10 and 11: a top-level string is passed through decoded, and everything else is
+    /// written back out as compact JSON.
+    let private measured : (string * string) list =
+        [
+            "\"hello world\"", "hello world"
+            "\"he said \\\"hi\\\"\"", "he said \"hi\""
+            "\"a\\\\b\\tc\\nd\"", "a\\b\tc\nd"
+            "\"\"", ""
+            "\"\\ud83d\\udc36 pawprint\"", "\U0001F436 pawprint"
+            "\"a\\u0000b\"", "a"
+            "\"\\u0000\"", ""
+            "\"é<&>\"", "é<&>"
+            "true", "true"
+            "false", "false"
+            "null", "null"
+            "50", "50"
+            "-7", "-7"
+            "9007199254740993", "9007199254740993"
+            "0", "0"
+            "-0", "0"
+            "-9223372036854775808", "-9223372036854775808"
+            "18446744073709551615", "18446744073709551615"
+            """[1, "two", true]""", """[1,"two",true]"""
+            """{"a": 1, "b": "c"}""", """{"a":1,"b":"c"}"""
+            """{ "a" : [ { "b" : "é" } ] }""", """{"a":[{"b":"é"}]}"""
+            "[-0, {\"k\": -0}]", """[0,{"k":0}]"""
+            "[]", "[]"
+            "{}", "{}"
+            """{"k": 1, "k": 2}""", """{"k":1,"k":2}"""
+            """["é<&>"]""", """["é<&>"]"""
+            """{"é<&>": 1}""", """{"é<&>":1}"""
+            """["a\"b"]""", """["a\"b"]"""
+            """["a\\b"]""", """["a\\b"]"""
+            """["a\nb"]""", """["a\nb"]"""
+            """["a\u000Bb"]""", """["a\u000Bb"]"""
+            """["a\u0001b"]""", """["a\u0001b"]"""
+            """["a\u0000b"]""", """["a\u0000b"]"""
+            """["a\/b"]""", """["a/b"]"""
+            // The host does not escape these, so the expectation holds the characters themselves.
+            """["a\u007Fb"]""", "[\"a\u007Fb\"]"
+            """["\u2028\u2029\u00A0"]""", "[\"\u2028\u2029\u00A0\"]"
+            """["😀"]""", """["😀"]"""
+        ]
+
+    [<Test>]
+    let ``values are what the host was measured to make of them`` () =
+        for value, expected in measured do
+            readOk (single value) |> shouldEqual (Map.ofList [ "P", expected ])
+
+    /// The escaping of a string inside an array, replayed against every code point it was measured at: the fixture
+    /// holds what `AppContext.GetData` returned in a real process for `["<one character>"]`.
+    [<Test>]
+    let ``every measured code point is escaped exactly as the real host escaped it`` () =
+        let fixture =
+            Assembly.getEmbeddedResource (Reflection.Assembly.GetExecutingAssembly ()) "host-escape-sweep.json"
+            |> JsonDocument.Parse
+
+        let observations =
+            fixture.RootElement.GetProperty("observations").EnumerateObject () |> List.ofSeq
+
+        observations.Length |> shouldEqual 291
+
+        let failures =
+            observations
+            |> List.choose (fun observation ->
+                let codePoint = Convert.ToInt32 (observation.Name, 16)
+                let expected = observation.Value.GetString ()
+                let value = JsonSerializer.Serialize [| Char.ConvertFromUtf32 codePoint |]
+
+                match read (utf8 (single value)) with
+                | Properties p when p = Map.ofList [ "P", expected ] -> None
+                | other -> Some (observation.Name, expected, other)
+            )
+
+        failures |> shouldEqual []
+
+    /// The host holds these as doubles, and writes a double back out with rapidjson's dtoa, which is not modelled:
+    /// measured, it writes `1.50` as "1.5", `1e3` as "1000.0" and `18446744073709551616` as
+    /// "18446744073709552000.0".
+    [<TestCase "1.5">]
+    [<TestCase "1.50">]
+    [<TestCase "1.0">]
+    [<TestCase "-0.0">]
+    [<TestCase "1e3">]
+    [<TestCase "1E+2">]
+    [<TestCase "1e-400">]
+    [<TestCase "18446744073709551616">]
+    [<TestCase "-9223372036854775809">]
+    [<TestCase "[\"a\", 1.5]">]
+    [<TestCase "{\"k\": 1.5}">]
+    [<TestCase "[[[1.5]]]">]
+    let ``a double is not reproduced, and the reason names the property`` (value : string) =
+        let reason =
+            notReproducible (document $"{{ \"Fine\": 1, \"Some.Property\": %s{value}, \"AlsoFine\": true }}")
+
+        reason |> shouldContainText "Some.Property"
+
+    [<TestCase "1e400">]
+    [<TestCase "-1e400">]
+    [<TestCase "0e309">]
+    let ``a number too big for a double fails the whole file`` (value : string) =
+        rejected (single value) |> ignore<string>
+
+        rejected (document $"{{ \"P\": %s{value}, \"P\": \"shadowed\" }}")
+        |> ignore<string>
+
+    // ------------------------------------------------------------------
+    // Names.
+    // ------------------------------------------------------------------
+
+    [<Test>]
+    let ``names are decoded, and cut short at a NUL`` () =
+        readOk (document "{ \"\\u0072ight\": 1, \"Key\\u0000suffix\": \"keyed\", \"é\": 2 }")
+        |> shouldEqual (Map.ofList [ "right", "1" ; "Key", "keyed" ; "é", "2" ])
+
+    /// hostfxr 8 to 10 keep the last of several properties of one name, and hostfxr 11 the first
+    /// (dotnet/runtime#128383); measured on each. Which hostfxr runs the application is not known here, so they
+    /// are reproduced only where they agree.
+    [<Test>]
+    let ``of several properties of one name, hostfxr 11 keeps the first and earlier hosts the last`` () =
+        readOk (document """{ "P": "same", "Q": 1, "P": "same" }""")
+        |> shouldEqual (Map.ofList [ "P", "same" ; "Q", "1" ])
+
+        // The values need only render the same.
+        readOk (document """{ "P": 1, "P": "1" }""")
+        |> shouldEqual (Map.ofList [ "P", "1" ])
+
+        // Neither generation keeps a middle one.
+        readOk (document """{ "P": "a", "P": 1.5, "P": "b\u0000c", "P": "a" }""")
+        |> shouldEqual (Map.ofList [ "P", "a" ])
+
+        notReproducible (document """{ "P": "first", "P": "last" }""")
+        |> shouldContainText "P"
+
+        notReproducible (document """{ "P": 1.5, "P": "final" }""") |> ignore<string>
+        notReproducible (document """{ "P": "final", "P": 1.5 }""") |> ignore<string>
+
+    [<Test>]
+    let ``names which are the same once cut short at a NUL are one name`` () =
+        readOk (document "{ \"K\\u0000x\": \"v\", \"K\\u0000y\": \"v\", \"K\": \"v\" }")
+        |> shouldEqual (Map.ofList [ "K", "v" ])
+
+        notReproducible (document "{ \"K\\u0000x\": \"one\", \"K\\u0000y\": \"two\" }")
+        |> ignore<string>
+
+        notReproducible (document "{ \"K\": \"one\", \"K\\u0000y\": \"two\" }")
+        |> ignore<string>
+
+    /// From .NET 11 the runtime reads `APP_PATHS` back from its binder, which normalises it.
+    [<Test>]
+    let ``APP_PATHS is not reproduced, though other spellings of it are ordinary properties`` () =
+        notReproducible (document """{ "APP_PATHS": "/tmp:/bin:" }""")
+        |> shouldContainText "APP_PATHS"
+
+        notReproducible (document "{ \"APP_PATHS\\u0000x\": \"/tmp\" }")
+        |> ignore<string>
+
+        readOk (document """{ "app_paths": "a", "APP_PATHS_": "b" }""")
+        |> shouldEqual (Map.ofList [ "app_paths", "a" ; "APP_PATHS_", "b" ])
+
+    /// The host puts `DOTNET_STARTUP_HOOKS` from its environment before `STARTUP_HOOKS`.
+    [<Test>]
+    let ``STARTUP_HOOKS is not reproduced, though other spellings of it are ordinary properties`` () =
+        notReproducible (document """{ "STARTUP_HOOKS": "/hook.dll" }""")
+        |> shouldContainText "DOTNET_STARTUP_HOOKS"
+
+        readOk (document """{ "startup_hooks": "a" }""")
+        |> shouldEqual (Map.ofList [ "startup_hooks", "a" ])
+
+    // ------------------------------------------------------------------
+    // The file around the properties.
+    // ------------------------------------------------------------------
+
+    [<Test>]
+    let ``a file with no configProperties has no properties`` () =
+        readOk """{ "runtimeOptions": { "tfm": "net8.0" } }""" |> shouldEqual Map.empty
+        readOk """{ "runtimeOptions": {} }""" |> shouldEqual Map.empty
+        readOk (document "{}") |> shouldEqual Map.empty
+
+    /// `runtime_config_t::parse_opts` returns success at once for a null `runtimeOptions`.
+    [<Test>]
+    let ``a null runtimeOptions has no properties`` () =
+        readOk """{ "runtimeOptions": null }""" |> shouldEqual Map.empty
+
+    /// `runtime_config_t::ensure_parsed` fails a runtimeconfig.json with no `runtimeOptions`, and `parse_opts` one
+    /// whose `runtimeOptions` is neither an object nor null.
+    [<Test>]
+    let ``the host refuses a file whose runtimeOptions is missing or not an object`` () =
+        rejected "{}" |> shouldContainText "runtimeOptions"
+        rejected """{ "notRuntimeOptions": {} }""" |> ignore<string>
+        rejected """{ "runtimeOptions": [] }""" |> ignore<string>
+        rejected """{ "runtimeOptions": "no" }""" |> ignore<string>
+        rejected """{ "runtimeOptions": 1 }""" |> ignore<string>
+
+    /// `parse_opts` calls `GetObject` on `configProperties` without checking what it is, which on anything but an
+    /// object is undefined behaviour in rapidjson.
+    [<TestCase "null">]
+    [<TestCase "[]">]
+    [<TestCase "\"no\"">]
+    [<TestCase "1">]
+    [<TestCase "true">]
+    let ``a configProperties which is not an object is not reproduced`` (value : string) =
+        notReproducible (document value) |> shouldContainText "configProperties"
+
+    /// rapidjson's `FindMember` finds the first member of a name.
+    [<Test>]
+    let ``the first runtimeOptions and the first configProperties are the ones read`` () =
+        readOk
+            """{ "runtimeOptions": { "configProperties": { "P": "first" } },
+                 "runtimeOptions": { "configProperties": { "P": "second" } } }"""
+        |> shouldEqual (Map.ofList [ "P", "first" ])
+
+        readOk
+            """{ "runtimeOptions": { "configProperties": { "P": "first" },
+                                     "configProperties": { "P": "second" } } }"""
+        |> shouldEqual (Map.ofList [ "P", "first" ])
+
+        readOk """{ "runtimeOptions": null, "runtimeOptions": { "configProperties": { "P": "v" } } }"""
+        |> shouldEqual Map.empty
+
+    [<Test>]
+    let ``the file is read as the host's JSON reader reads it`` () =
+        readOk (document "{ /* why */ \"P\": \"v\" // trailing\n }")
+        |> shouldEqual (Map.ofList [ "P", "v" ])
+
+        readOk (document """{ "P": "v" }""" + """ {"another": "document"} not even json""")
+        |> shouldEqual (Map.ofList [ "P", "v" ])
+
+        readOk """{ "\u0072untimeOptions": { "\u0063onfigProperties": { "P": "v" } } }"""
+        |> shouldEqual (Map.ofList [ "P", "v" ])
+
+        match read (Array.append [| 0xEFuy ; 0xBBuy ; 0xBFuy |] (utf8 (single "\"v\""))) with
+        | Properties p -> p |> shouldEqual (Map.ofList [ "P", "v" ])
+        | other -> failwith $"%A{other}"
+
+        rejected "" |> ignore<string>
+        rejected "not json at all" |> ignore<string>
+        rejected """{ "runtimeOptions": """ |> ignore<string>
+        rejected (document """{ "P": "v", }""") |> ignore<string>
+        rejected "[]" |> ignore<string>
+
+        for encoding in [ Text.Encoding.Unicode ; Text.Encoding.UTF32 ] do
+            match read (Array.append (encoding.GetPreamble ()) (encoding.GetBytes (single "\"v\""))) with
+            | HostWouldReject _ -> ()
+            | other -> failwith $"%A{other}"
+
+    /// Where the generations of the host's JSON reader read a file differently, which hostfxr is installed decides
+    /// what happens. hostfxr 7 and 8 accept a lone low surrogate escape, and later ones refuse it.
+    [<Test>]
+    let ``a file the generations of the host's reader read differently is not reproduced`` () =
+        notReproducible (single "\"\\udc00\"") |> ignore<string>
+
+    // ------------------------------------------------------------------
+    // Bytes which are not UTF-8.
+    // ------------------------------------------------------------------
+
+    /// `C0 AF`, an overlong encoding of `/`.
+    let private notUtf8 : byte[] = [| 0xC0uy ; 0xAFuy |]
+
+    let private withRaw (before : string) (raw : byte[]) (after : string) : byte[] =
+        Array.concat [ utf8 before ; raw ; utf8 after ]
+
+    /// On Windows the host refuses a string which is not UTF-8 as it parses. Elsewhere it hands the bytes on, and
+    /// the runtime replaces them in a way not modelled here: measured, it makes two U+FFFD of `ED A0 80`, where
+    /// .NET's decoder makes three.
+    [<Test>]
+    let ``a property which is not UTF-8 is refused on Windows and not reproduced elsewhere`` () =
+        let cases =
+            [
+                withRaw "{ \"runtimeOptions\": { \"configProperties\": { \"P\": \"a" notUtf8 "b\" } } }"
+                withRaw "{ \"runtimeOptions\": { \"configProperties\": { \"P\": [\"a" notUtf8 "b\"] } } }"
+                withRaw "{ \"runtimeOptions\": { \"configProperties\": { \"P\": {\"a" notUtf8 "b\": 1} } } }"
+                withRaw "{ \"runtimeOptions\": { \"configProperties\": { \"P" notUtf8 "\": \"v\" } } }"
+            ]
+
+        for file in cases do
+            match readAs HostPlatform.Unix file with
+            | NotReproducible _ -> ()
+            | other -> failwith $"%A{other}"
+
+            match readAs HostPlatform.Windows file with
+            | HostWouldReject _ -> ()
+            | other -> failwith $"%A{other}"
+
+    [<Test>]
+    let ``bytes which are not UTF-8 matter only where they reach the property bag`` () =
+        let cases =
+            [
+                // In a section nothing reads.
+                withRaw
+                    "{ \"runtimeOptions\": { \"ignored\": { \"k\": \""
+                    notUtf8
+                    "\" }, \"configProperties\": { \"P\": \"v\" } } }"
+                // In the name of a member nothing reads.
+                withRaw "{ \"ignored" notUtf8 "\": 1, \"runtimeOptions\": { \"configProperties\": { \"P\": \"v\" } } }"
+                // After a NUL, where the host's C string has already ended.
+                withRaw "{ \"runtimeOptions\": { \"configProperties\": { \"P\": \"v\\u0000" notUtf8 "\" } } }"
+                withRaw "{ \"runtimeOptions\": { \"configProperties\": { \"P\\u0000" notUtf8 "\": \"v\" } } }"
+                // In a property shadowed for every generation.
+                withRaw
+                    "{ \"runtimeOptions\": { \"configProperties\": { \"P\": \"v\", \"P\": \""
+                    notUtf8
+                    "\", \"P\": \"v\" } } }"
+            ]
+
+        for file in cases do
+            readAs HostPlatform.Unix file
+            |> shouldEqual (Properties (Map.ofList [ "P", "v" ]))
+
+    // ------------------------------------------------------------------
+    // Depth.
+    // ------------------------------------------------------------------
+
+    let private nested (depth : int) : string =
+        String.replicate depth "[" + "1" + String.replicate depth "]"
+
+    [<Test>]
+    let ``a value nested as deep as the reader goes is written out, on an ordinary stack`` () =
+        // The value sits three below the root: the root, runtimeOptions and configProperties.
+        let depth = HostJson.MaxDepth - 3
+        let mutable result = None
+
+        // An exception escaping the thread would take the test process down with it.
+        let thread =
+            Thread (
+                (fun () ->
+                    result <-
+                        try
+                            Some (Ok (read (utf8 (single (nested depth)))))
+                        with e ->
+                            Some (Error (string e))
+                ),
+                // .NET's default, which is what the reader needs at that depth.
+                1536 * 1024
+            )
+
+        thread.Start ()
+        thread.Join ()
+
+        result
+        |> shouldEqual (Some (Ok (Properties (Map.ofList [ "P", nested depth ]))))
+
+    [<Test>]
+    let ``a value nested deeper than the reader goes is not reproduced`` () =
+        notReproducible (single (nested HostJson.MaxDepth)) |> ignore<string>
+        notReproducible (single (nested 100_000)) |> ignore<string>
+
+    // ------------------------------------------------------------------
+    // Properties.
+    // ------------------------------------------------------------------
+
+    /// How the host writes a string inside an array or object: escaping `"`, `\` and the C0 controls, and nothing
+    /// else. This restates the policy, so on its own it would be circular; the measured code points above and the
+    /// real hosts below are what pin it down.
+    let private hostQuote (s : string) : string =
+        let builder = Text.StringBuilder ()
+        builder.Append '"' |> ignore
+
+        for c in s do
+            match c with
+            | '"' -> builder.Append "\\\"" |> ignore
+            | '\\' -> builder.Append "\\\\" |> ignore
+            | '\b' -> builder.Append "\\b" |> ignore
+            | '\f' -> builder.Append "\\f" |> ignore
+            | '\n' -> builder.Append "\\n" |> ignore
+            | '\r' -> builder.Append "\\r" |> ignore
+            | '\t' -> builder.Append "\\t" |> ignore
+            | c when c < ' ' -> builder.Append $"\\u%04X{int c}" |> ignore
+            | c -> builder.Append c |> ignore
+
+        builder.Append '"' |> ignore
+        builder.ToString ()
+
+    /// How the host writes a value out, or None where it holds a double.
+    let rec private hostWrite (json : Json) : string option =
+        match json with
+        | JNull -> Some "null"
+        | JBool true -> Some "true"
+        | JBool false -> Some "false"
+        | JInt i -> Some (i.ToString Globalization.CultureInfo.InvariantCulture)
+        | JReal _ -> None
+        | JString s -> Some (hostQuote s)
+        | JArray items ->
+            let written = items |> List.map hostWrite
+
+            if List.forall Option.isSome written then
+                written |> List.map Option.get |> String.concat "," |> sprintf "[%s]" |> Some
+            else
+                None
+        | JObject members ->
+            let written =
+                members
+                |> List.map (fun (k, v) -> hostWrite v |> Option.map (fun v -> hostQuote k + ":" + v))
+
+            if List.forall Option.isSome written then
+                written |> List.map Option.get |> String.concat "," |> sprintf "{%s}" |> Some
+            else
+                None
+
+    let private cut (s : string) : string = s.Split('\000').[0]
+
+    /// What the property bag holds for a property of this value, or None where it is not modelled.
+    let private bagValue (json : Json) : string option =
+        match json with
+        | JString s -> Some (cut s)
+        | other -> hostWrite other
+
+    /// What `Parse` should make of a `configProperties` object with these members: Some properties, or None if it
+    /// cannot say. A name is cut at a NUL, and where several share a name, hostfxr 11 keeps the first and earlier
+    /// hosts the last, so they must agree.
+    let private expected (members : (string * Json) list) : Map<string, string> option =
+        let each =
+            members
+            |> List.groupBy (fst >> cut)
+            |> List.map (fun (name, occurrences) ->
+                let first = bagValue (snd (List.head occurrences))
+                let last = bagValue (snd (List.last occurrences))
+
+                match first, last with
+                | Some a, Some b when a = b -> Some (name, a)
+                | _ -> None
+            )
+
+        if List.forall Option.isSome each then
+            each |> List.map Option.get |> Map.ofList |> Some
+        else
+            None
+
+    /// Property names, colliding often.
+    let private genName : Gen<string> =
+        Gen.frequency [ 3, genText ; 2, Gen.elements [ "k" ; "k\000a" ; "k\000b" ; "K" ; "" ] ]
+
+    /// These members, and some of them again with the value they had before.
+    let private withRepeats (genMembers : Gen<(string * Json) list>) : Gen<(string * Json) list> =
+        gen {
+            let! members = genMembers
+            let! repeats = Gen.listOf (Gen.choose (0, 1000))
+
+            return
+                match members with
+                | [] -> []
+                | _ -> members @ (repeats |> List.map (fun i -> members.[i % members.Length]))
+        }
+
+    let private documentOf (space : unit -> string) (escapeAll : bool) (members : (string * Json) list) : byte[] =
+        let options =
+            JObject
+                [
+                    "tfm", JString "net8.0"
+                    "rollForward", JString "LatestMajor"
+                    "framework", JObject [ "name", JString "Microsoft.NETCore.App" ; "version", JString "8.0.0" ]
+                    "configProperties", JObject members
+                ]
+
+        utf8 (render space escapeAll (JObject [ "runtimeOptions", options ]))
+
+    [<Test>]
+    let ``Parse agrees with a model of the host on generated properties`` () =
+        let property (members : (string * Json) list, seed : int, escapeAll : bool) : unit =
+            let random = Random seed
+            let space () = spaces.[random.Next spaces.Length]
+            let file = documentOf space escapeAll members
+
+            match expected members, read file with
+            | Some e, Properties actual -> actual |> shouldEqual e
+            | None, NotReproducible _ -> ()
+            | e, actual -> failwith $"expected %A{e} but got %A{actual}"
+
+        let gen =
+            Gen.zip3
+                (withRepeats (Gen.listOf (Gen.zip genName genJson)))
+                (ArbMap.defaults |> ArbMap.generate<int>)
+                (ArbMap.defaults |> ArbMap.generate<bool>)
+
+        Check.One (Config.QuickThrowOnFailure.WithMaxTest 1000, Prop.forAll (Arb.fromGen gen) property)
+
+    [<Test>]
+    let ``Parse answers every file, however broken`` () =
+        let base' = utf8 (single """[1, "two", {"k": null}, -0, 1.5]""")
+
+        let genFile =
+            gen {
+                let! cuts = Gen.choose (0, base'.Length)
+                let! position = Gen.choose (0, base'.Length)
+                let! noise = ArbMap.defaults |> ArbMap.generate<byte[]>
+
+                return
+                    Array.concat
+                        [
+                            base'.[.. position - 1]
+                            noise
+                            base'.[min base'.Length (position + cuts % 8) ..]
+                        ]
+            }
+
+        let property (file : byte[], windows : bool) : unit =
+            readAs (if windows then HostPlatform.Windows else HostPlatform.Unix) file
+            |> ignore<Read>
+
+        let gen = Gen.zip genFile (ArbMap.defaults |> ArbMap.generate<bool>)
+        Check.One (Config.QuickThrowOnFailure.WithMaxTest 2000, Prop.forAll (Arb.fromGen gen) property)
+
+    [<Test>]
+    let ``the public Parse reads as this platform's host does`` () =
+        let file =
+            withRaw "{ \"runtimeOptions\": { \"configProperties\": { \"P\": \"a" notUtf8 "b\" } } }"
+
+        let expected = readAs HostJson.CurrentPlatform file
+
+        ConfigProperties.Parse file |> ofResult |> shouldEqual expected
+
+    // ------------------------------------------------------------------
+    // The real hosts.
+    // ------------------------------------------------------------------
+
+    /// The names the host puts in the property bag itself, whatever the runtimeconfig.json says.
+    let private hostNames =
+        set
+            [
+                "TRUSTED_PLATFORM_ASSEMBLIES"
+                "NATIVE_DLL_SEARCH_DIRECTORIES"
+                "PLATFORM_RESOURCE_ROOTS"
+                "APP_CONTEXT_BASE_DIRECTORY"
+                "APP_CONTEXT_DEPS_FILES"
+                "FX_DEPS_FILE"
+                "PROBING_DIRECTORIES"
+                "RUNTIME_IDENTIFIER"
+                "HOST_RUNTIME_CONTRACT"
+            ]
+
+    /// The real hosts which can run HostPropertyProbe, which targets .NET 8.
+    let private probeHosts : Lazy<OracleHost list> =
+        lazy
+            (oracleHosts.Force ()
+             |> List.filter (fun host -> int (host.HostFxrVersion.Split('.').[0]) >= 8))
+
+    /// HostPropertyProbe, which prints its property bag.
+    let private probe : string =
+        Path.Combine (AppContext.BaseDirectory, "HostPropertyProbe.dll")
+
+    let private fromHex (hex : string) : string =
+        if hex = "-" then
+            ""
+        else
+            hex
+            |> Seq.chunkBySize 4
+            |> Seq.map (fun units -> char (Convert.ToInt32 (String units, 16)))
+            |> Array.ofSeq
+            |> String
+
+    /// What the real host `muxer` puts in the property bag of an application with this runtimeconfig.json, besides
+    /// the properties it sets itself; or None if it does not launch the application.
+    /// What the probe found: the major version of the runtime the host chose, and the property bag, less the
+    /// properties the host sets itself.
+    type private Launched =
+        {
+            Runtime : int
+            Bag : Map<string, string>
+        }
+
+    /// What the real host `muxer` does with an application with this runtimeconfig.json, launched with these
+    /// environment variables and none of the host's own; or None if it does not launch the application.
+    let private launch (muxer : string) (environment : (string * string) list) (file : byte[]) : Launched option =
+        let dir =
+            Path.Combine (Path.GetTempPath (), "locator-properties-" + Path.GetRandomFileName ())
+
+        Directory.CreateDirectory dir |> ignore<DirectoryInfo>
+
+        try
+            let app = Path.Combine (dir, "app.dll")
+            File.Copy (probe, app)
+            File.WriteAllBytes (Path.Combine (dir, "app.runtimeconfig.json"), file)
+
+            let psi = ProcessStartInfo (muxer, [ "exec" ; app ])
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+
+            for name in psi.Environment.Keys |> Seq.toList do
+                if name.StartsWith "DOTNET_" || name.StartsWith "COREHOST_" then
+                    psi.Environment.Remove name |> ignore<bool>
+
+            for name, value in environment do
+                psi.Environment.[name] <- value
+
+            use proc = Process.Start psi
+            let stdout = proc.StandardOutput.ReadToEndAsync ()
+            let stderr = proc.StandardError.ReadToEndAsync ()
+
+            if not (proc.WaitForExit (TimeSpan.FromMinutes 1.0)) then
+                proc.Kill true
+                failwith "the host did not exit within a minute"
+
+            stdout.Wait ()
+            stderr.Wait ()
+
+            if proc.ExitCode <> 0 then
+                if stdout.Result <> "" then
+                    failwith $"the probe failed after printing, with %i{proc.ExitCode}:\n%s{stderr.Result}"
+
+                None
+            else
+                match
+                    stdout.Result.Split ('\n', StringSplitOptions.RemoveEmptyEntries)
+                    |> List.ofArray
+                with
+                | runtime :: properties when runtime.StartsWith "runtime " ->
+                    let bag =
+                        properties
+                        |> Seq.map (fun line ->
+                            match line.Split ' ' with
+                            | [| name ; value |] -> fromHex name, fromHex value
+                            | _ -> failwith $"unrecognised probe output: %s{line}"
+                        )
+                        |> Seq.filter (fun (name, _) -> not (hostNames.Contains name))
+                        |> Map.ofSeq
+
+                    Some
+                        {
+                            Runtime = int (runtime.Substring "runtime ".Length)
+                            Bag = bag
+                        }
+                | _ -> failwith $"unrecognised probe output:\n%s{stdout.Result}"
+        finally
+            Directory.Delete (dir, true)
+
+    /// The property bag of an application with this runtimeconfig.json, launched by the real host `muxer`, less the
+    /// properties the host sets itself; or None if it does not launch the application.
+    let private hostBag (muxer : string) (file : byte[]) : Map<string, string> option =
+        launch muxer [] file |> Option.map _.Bag
+
+    /// Values with no doubles in them, which are not reproduced, so that a document is checked against the hosts.
+    let private genOracleValue : Gen<Json> =
+        let rec noReals (json : Json) : Json =
+            match json with
+            | JReal _ -> JInt Int128.Zero
+            | JArray items -> JArray (List.map noReals items)
+            | JObject members -> JObject (members |> List.map (fun (k, v) -> k, noReals v))
+            | other -> other
+
+        Gen.map noReals genJson
+
+    /// Members whose names are distinct, so that most documents are reproduced, but for some repeated with the value
+    /// they had before.
+    let private genOracleMembers : Gen<(string * Json) list> =
+        Gen.zip genText genOracleValue
+        |> Gen.listOf
+        |> Gen.map (List.mapi (fun i (name, value) -> $"%i{i}:%s{name}", value))
+        |> withRepeats
+
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts put in the property bag what Parse says they do`` () =
+        let hosts = probeHosts.Force ()
+
+        let documents =
+            Gen.zip3
+                genOracleMembers
+                (ArbMap.defaults |> ArbMap.generate<int>)
+                (ArbMap.defaults |> ArbMap.generate<bool>)
+            |> Gen.map (fun (members, seed, escapeAll) ->
+                let random = Random seed
+                documentOf (fun () -> spaces.[random.Next spaces.Length]) escapeAll members
+            )
+            |> Gen.sampleWithSize 20 60
+            // The probe itself, which sets nothing, and a file the host refuses.
+            |> Array.append [| documentOf (fun () -> "") false [] ; utf8 """{ "runtimeOptions": [] }""" |]
+
+        let outcomes =
+            documents
+            |> Array.Parallel.map (fun file ->
+                let ours = readAs HostPlatform.Unix file
+
+                for host in hosts do
+                    let theirs = hostBag host.Muxer file
+
+                    let agrees =
+                        match ours, theirs with
+                        | Properties p, Some bag -> p = bag
+                        | HostWouldReject _, None -> true
+                        | NotReproducible _, _ -> true
+                        | _ -> false
+
+                    if not agrees then
+                        failwith
+                            $"for the document\n%s{Text.Encoding.UTF8.GetString file}\nhostfxr %s{host.HostFxrVersion} gave %A{theirs} and Parse %A{ours}"
+
+                ours
+            )
+
+        // Guard against generated documents of which nothing can be said. The rest are mostly empty or not reproduced
+        // because they name one property twice.
+        let reproduced =
+            outcomes
+            |> Seq.filter (
+                function
+                | Properties p -> not p.IsEmpty
+                | _ -> false
+            )
+            |> Seq.length
+
+        reproduced |> shouldBeGreaterThan (outcomes.Length / 2)
+
+    /// The values written out by hand above are what every real host makes of them.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts make of each measured value what it says`` () =
+        let members = measured |> List.mapi (fun i (value, _) -> $"\"M%i{i}\": %s{value}")
+
+        let file = utf8 (document ("{" + String.concat ", " members + "}"))
+
+        let expected =
+            measured |> List.mapi (fun i (_, bag) -> $"M%i{i}", bag) |> Map.ofList
+
+        for host in probeHosts.Force () do
+            match hostBag host.Muxer file with
+            | Some bag -> (host.HostFxrVersion, bag) |> shouldEqual (host.HostFxrVersion, expected)
+            | None -> failwith $"hostfxr %s{host.HostFxrVersion} did not launch the probe"
+
+    /// The reason the duplicates above are not reproduced: the generations keep different ones.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts keep the first of a name from hostfxr 11 and the last before it`` () =
+        let file =
+            utf8 (
+                document "{ \"P\": \"first\", \"P\": \"middle\", \"P\": \"last\", \"K\\u0000x\": 1, \"K\\u0000y\": 2 }"
+            )
+
+        notReproducible (Text.Encoding.UTF8.GetString file)
+        |> shouldContainText "hostfxr 11 keeps the first"
+
+        for host in probeHosts.Force () do
+            let expected =
+                if host.Reader = HostJsonReader.Net11 then
+                    Map.ofList [ "P", "first" ; "K", "1" ]
+                else
+                    Map.ofList [ "P", "last" ; "K", "2" ]
+
+            (host.HostFxrVersion, hostBag host.Muxer file)
+            |> shouldEqual (host.HostFxrVersion, Some expected)
+
+    /// The reason `APP_PATHS` is not reproduced.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the .NET 11 runtime normalises APP_PATHS and earlier runtimes do not`` () =
+        let file = utf8 (document """{ "APP_PATHS": "/tmp:/bin:" }""")
+
+        for host in probeHosts.Force () do
+            match launch host.Muxer [] file with
+            | Some launched ->
+                let expected = if launched.Runtime >= 11 then "/tmp:/bin" else "/tmp:/bin:"
+
+                (launched.Runtime, launched.Bag)
+                |> shouldEqual (launched.Runtime, Map.ofList [ "APP_PATHS", expected ])
+            | None -> failwith $"hostfxr %s{host.HostFxrVersion} did not launch the probe"
+
+    /// The reason `STARTUP_HOOKS` is not reproduced. The hooks are never run: the runtime is told not to.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts put DOTNET_STARTUP_HOOKS before STARTUP_HOOKS`` () =
+        let file =
+            utf8 (document """{ "STARTUP_HOOKS": "ConfigHook", "System.StartupHookProvider.IsSupported": false }""")
+
+        for host in probeHosts.Force () do
+            let bag (environment : (string * string) list) =
+                match launch host.Muxer environment file with
+                | Some launched -> launched.Bag.TryFind "STARTUP_HOOKS"
+                | None -> failwith $"hostfxr %s{host.HostFxrVersion} did not launch the probe"
+
+            (host.HostFxrVersion, bag [])
+            |> shouldEqual (host.HostFxrVersion, Some "ConfigHook")
+
+            (host.HostFxrVersion, bag [ "DOTNET_STARTUP_HOOKS", "EnvHook" ])
+            |> shouldEqual (host.HostFxrVersion, Some "EnvHook:ConfigHook")
