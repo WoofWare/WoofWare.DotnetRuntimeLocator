@@ -1606,6 +1606,65 @@ module TestResolveFrameworks =
         |> canonical
         |> shouldEqual (Path.Combine (target.Path, "real.runtimeconfig.json"))
 
+    /// A DLL which does not exist is named in its directory as realpath resolves that directory, so a `..` after a
+    /// link steps up from where the link leads.
+    [<Test>]
+    let ``RuntimeConfigPathForDll resolves the directory of a DLL which does not exist`` () =
+        use outer = new TempDir ()
+        let sub = Path.Combine (outer.Path, "store", "sub")
+        Directory.CreateDirectory sub |> ignore<DirectoryInfo>
+        use elsewhere = new TempDir ()
+        let current = Path.Combine (elsewhere.Path, "current")
+        Directory.CreateSymbolicLink (current, sub) |> ignore<FileSystemInfo>
+
+        DotnetRuntime.RuntimeConfigPathForDll (Path.Combine (current, "..", "missing.dll"))
+        |> shouldEqual (Path.Combine (outer.Path, "store", "missing.runtimeconfig.json"))
+
+    /// `SelectForDll` finds the `dotnet` installation as hostfxr's muxer does, from the muxer's realpath, just as it
+    /// finds the application.
+    [<Test>]
+    let ``SelectForDll finds the muxer through a symbolic link as hostfxr does`` () =
+        use root = new FakeRoot ()
+
+        let config =
+            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}"""
+
+        root.PopulateRaw flatMajors (Text.Encoding.UTF8.GetBytes config)
+        use elsewhere = new TempDir ()
+        let current = Path.Combine (elsewhere.Path, "current")
+
+        Directory.CreateSymbolicLink (current, Path.GetDirectoryName root.AppDll)
+        |> ignore<FileSystemInfo>
+
+        let appDll = Path.Combine (current, "..", "app", "app.dll")
+        let muxer = Path.Combine (current, "..", "dotnet")
+
+        match runHost root.Muxer root.AppDll None None with
+        | HostOutcome.Resolved resolved -> hostSelection resolved |> shouldEqual "Microsoft.NETCore.App 8.0.1"
+        | other -> failwith $"expected hostfxr to resolve, got %A{other}"
+
+        withHostEnv None None (fun () -> DotnetRuntime.SelectForDll (appDll, muxer))
+        |> Seq.skip 1
+        |> Seq.map (fun dir -> Path.GetFileName (canonical dir))
+        |> List.ofSeq
+        |> shouldEqual [ "8.0.1" ]
+
+    /// An application naming no framework needs no installation to answer for, so `SelectForDll` does not look for
+    /// one, as `ResolveFrameworksForDll` does not.
+    [<Test>]
+    let ``SelectForDll needs no installation for an application naming no framework`` () =
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+
+        File.WriteAllText (
+            Path.Combine (dir.Path, "app.runtimeconfig.json"),
+            """{"runtimeOptions": {"tfm": "net8.0", "includedFrameworks": []}}"""
+        )
+
+        withHostEnv None None (fun () -> selectOurs (Path.Combine (dir.Path, "no-such-dotnet")) appDll)
+        |> shouldEqual ""
+
     /// The application's runtimeconfig.json is read once: from a FIFO, a second read would wait for a second writer.
     [<Test>]
     let ``the application's runtimeconfig is read once`` () =
@@ -1631,10 +1690,11 @@ module TestResolveFrameworks =
         let finished = selection.Wait (TimeSpan.FromSeconds 30.0)
 
         if not finished then
-            // Release the second read, so that nothing is left waiting.
-            (write ()).Wait ()
+            // Release a second read, so that nothing is left waiting; a writer with no reader is abandoned.
+            (write ()).Wait (TimeSpan.FromSeconds 5.0) |> ignore<bool>
 
-        writer.Wait ()
+        // A writer whose write nobody read is abandoned too.
+        writer.Wait (TimeSpan.FromSeconds 5.0) |> shouldEqual true
         finished |> shouldEqual true
         selection.Result |> Seq.length |> shouldBeGreaterThan 0
 

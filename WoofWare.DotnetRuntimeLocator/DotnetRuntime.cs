@@ -399,9 +399,7 @@ public static partial class DotnetRuntime
     /// </exception>
     public static string RuntimeConfigPathForDll(string dllPath)
     {
-        if (!dllPath.EndsWith(".dll", StringComparison.Ordinal))
-            throw new ArgumentException(
-                $"RuntimeConfigPathForDll requires the input DLL to have the extension '.dll'; provided: {dllPath}");
+        RequireDllExtension(dllPath, nameof(RuntimeConfigPathForDll));
 
         return RuntimeConfigPathOf(ApplicationFile(dllPath).Path);
     }
@@ -423,8 +421,13 @@ public static partial class DotnetRuntime
     ///     <para>
     ///         Each framework the runtimeconfig names is looked for in the installation on its own, without
     ///         following that framework's own runtimeconfig to the frameworks it is built on, as hostfxr does. A
-    ///         framework which is not installed is left out of the answer, where hostfxr would refuse to launch.
-    ///         <see cref="ResolveFrameworksForDll" /> does both as hostfxr does.
+    ///         framework which is not installed is left out of the answer, where hostfxr would refuse to launch. Nor
+    ///         does it refuse the installations whose versions hostfxr ranks in a way not modelled here: two versions
+    ///         differing only in build metadata, of which it takes the first listed, and a numeric prerelease
+    ///         identifier wider than 32 bits, which it compares at full width.
+    ///         <see cref="ResolveFrameworksForDll" /> does all of these as hostfxr does. The installation is the one
+    ///         <paramref name="dotnet" /> leads to, found as <see cref="ResolveFrameworksForDll" /> finds it; where the
+    ///         runtimeconfig names no framework, none is looked for.
     ///     </para>
     /// </remarks>
     /// <param name="dllPath">Path to an OutputType=Exe .dll file.</param>
@@ -448,17 +451,14 @@ public static partial class DotnetRuntime
     /// </exception>
     public static IReadOnlyList<string> SelectForDll(string dllPath, string? dotnet = null)
     {
-        if (!dllPath.EndsWith(".dll", StringComparison.Ordinal))
-            throw new ArgumentException(
-                $"SelectForDll requires the input DLL to have the extension '.dll'; provided: {dllPath}");
+        RequireDllExtension(dllPath, nameof(SelectForDll));
 
         var (appDirectory, _, config) = ReadApplicationConfig(dllPath, nameof(SelectForDll), false);
 
-        var availableRuntimes = dotnet == null
-            ? DotnetEnvironmentInfo.Get()
-            : DotnetEnvironmentInfo.GetSpecific(new FileInfo(dotnet));
+        // No framework to look for, so no installation to look in.
+        if (config.References.Count == 0) return [appDirectory];
 
-        var runtimes = SelectRuntime(config.References, availableRuntimes);
+        var runtimes = SelectRuntime(config.References, InstallationFor(dotnet));
 
         return runtimes.SelectMany(runtime => runtime.Value.Visit(framework => new[] { $"{framework.Path}/{framework.Version}" },
             sdk => [sdk.Path],

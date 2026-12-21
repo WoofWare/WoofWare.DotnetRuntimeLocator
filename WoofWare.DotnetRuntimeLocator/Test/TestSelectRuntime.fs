@@ -261,7 +261,9 @@ module TestSelectRuntime =
 
             let dirs = DotnetRuntime.SelectForDll (Path.Combine (dir, "fantomas.dll"))
 
-            dirs.[0] |> shouldEqual (DirectoryInfo(dir).FullName)
+            // The application's directory, spelled as its realpath, which on macOS differs from the temporary path.
+            File.Exists (Path.Combine (dirs.[0], "fantomas.runtimeconfig.json"))
+            |> shouldEqual true
 
             let frameworks =
                 dirs

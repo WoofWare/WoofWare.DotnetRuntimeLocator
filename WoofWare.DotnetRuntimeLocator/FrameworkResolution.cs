@@ -109,8 +109,7 @@ public static partial class DotnetRuntime
     /// <exception cref="NotSupportedException">A setting described above, which is not modelled, is in effect.</exception>
     public static IReadOnlyList<ResolvedFramework> ResolveFrameworksForDll(string dllPath, string? dotnet = null)
     {
-        // Validates the extension of the path the caller gave.
-        RuntimeConfigPathForDll(dllPath);
+        RequireDllExtension(dllPath, nameof(ResolveFrameworksForDll));
 
         var (_, configFilePath, appConfig) = ReadApplicationConfig(dllPath, nameof(ResolveFrameworksForDll), true);
 
@@ -118,24 +117,35 @@ public static partial class DotnetRuntime
         // `framework` or `frameworks` property, even an empty one.
         if (!appConfig.IsFrameworkDependent) return [];
 
+        return new FrameworkWalk(InstallationFor(dotnet), configFilePath).Resolve(appConfig.References);
+    }
+
+    /// <exception cref="ArgumentException"><paramref name="dllPath" /> does not end in ".dll".</exception>
+    private static void RequireDllExtension(string dllPath, string caller)
+    {
+        if (!dllPath.EndsWith(".dll", StringComparison.Ordinal))
+            throw new ArgumentException(
+                $"{caller} requires the input DLL to have the extension '.dll'; provided: {dllPath}");
+    }
+
+    /// <summary>
+    ///     The installation the `dotnet` muxer at <paramref name="dotnet" /> runs applications from, or that of the
+    ///     muxer <see cref="DotnetEnvironmentInfo.Get" /> finds, if null.
+    /// </summary>
+    /// <exception cref="FileNotFoundException">There is no muxer at <paramref name="dotnet" />.</exception>
+    private static DotnetEnvironmentInfo InstallationFor(string? dotnet)
+    {
         // The muxer at this path finds its root from its own realpath, and .NET's FileInfo would collapse a `..`
         // without regard to links, inventorying some other directory. A path found rather than given is no different.
         var dotnetPath = dotnet ?? DotnetEnvironmentInfo.DefaultDotnetExePath();
-        DotnetEnvironmentInfo env;
-        if (dotnetPath == null)
-        {
-            // No `dotnet` found: as DotnetEnvironmentInfo.Get does, let hostfxr decide.
-            env = DotnetEnvironmentInfo.GetSpecific(null);
-        }
-        else
-        {
-            var muxer = OperatingSystem.IsWindows() ? dotnetPath : RealPath(dotnetPath);
-            if (muxer is null || !File.Exists(muxer))
-                throw new FileNotFoundException($"The dotnet executable does not exist: {dotnetPath}", dotnetPath);
-            env = DotnetEnvironmentInfo.GetSpecific(new FileInfo(muxer));
-        }
 
-        return new FrameworkWalk(env, configFilePath).Resolve(appConfig.References);
+        // No `dotnet` found: as DotnetEnvironmentInfo.Get does, let hostfxr decide.
+        if (dotnetPath == null) return DotnetEnvironmentInfo.GetSpecific(null);
+
+        var muxer = OperatingSystem.IsWindows() ? dotnetPath : RealPath(dotnetPath);
+        if (muxer is null || !File.Exists(muxer))
+            throw new FileNotFoundException($"The dotnet executable does not exist: {dotnetPath}", dotnetPath);
+        return DotnetEnvironmentInfo.GetSpecific(new FileInfo(muxer));
     }
 
     /// <summary>
@@ -211,14 +221,27 @@ public static partial class DotnetRuntime
 
     /// <summary>
     ///     The application hostfxr launches for <paramref name="dllPath" />: its realpath (except on Windows), and
-    ///     whether it exists. Where it does not, this is the path given, made absolute.
+    ///     whether it exists. Where it does not (or is a link to nothing), this is the file named as given, in its
+    ///     directory's realpath; or, where that directory has none, the path given, made absolute.
     /// </summary>
     /// <exception cref="NotSupportedException">See <see cref="RealPath" />.</exception>
     private static (string Path, bool Exists) ApplicationFile(string dllPath)
     {
         // The realpath comes first: .NET's own file APIs collapse `..` without regard to links.
-        var app = OperatingSystem.IsWindows() ? Path.GetFullPath(dllPath) : RealPath(dllPath);
-        return app is not null && File.Exists(app) ? (app, true) : (Path.GetFullPath(dllPath), false);
+        if (OperatingSystem.IsWindows())
+        {
+            var full = Path.GetFullPath(dllPath);
+            return (full, File.Exists(full));
+        }
+
+        var app = RealPath(dllPath);
+        if (app is not null && File.Exists(app)) return (app, true);
+
+        var absolute = Path.IsPathRooted(dllPath) ? dllPath : Path.Combine(Environment.CurrentDirectory, dllPath);
+        var name = absolute.Substring(absolute.LastIndexOf('/') + 1);
+        var directory = absolute.Substring(0, absolute.LastIndexOf('/') + 1);
+        var realDirectory = RealPath(directory);
+        return (realDirectory is null ? Path.GetFullPath(dllPath) : Path.Combine(realDirectory, name), false);
     }
 
     /// <summary>
