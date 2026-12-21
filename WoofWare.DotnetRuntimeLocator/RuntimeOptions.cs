@@ -55,11 +55,19 @@ internal abstract record OptionsWalk
 /// </summary>
 /// <param name="Name">The name, up to any NUL, as hostfxr copies it out as a C string.</param>
 /// <param name="Version">The version, up to any NUL.</param>
+/// <param name="Policy">
+///     The roll-forward policy hostfxr gives the reference, but for any the reference sets itself: DOTNET_ROLL_FORWARD's,
+///     or the default in force when the reference is read. A <c>rollForward</c> read later does not change it.
+/// </param>
 /// <param name="SetsRollForwardSettings">
 ///     Whether the reference sets its own <c>rollForward</c>, <c>applyPatches</c> or
 ///     <c>rollForwardOnNoCandidateFx</c>.
 /// </param>
-internal sealed record WalkedFramework(HostString Name, HostString Version, bool SetsRollForwardSettings);
+internal sealed record WalkedFramework(
+    HostString Name,
+    HostString Version,
+    RollForward Policy,
+    bool SetsRollForwardSettings);
 
 /// <summary>
 ///     The settings <c>runtime_config_t::mark_specified_setting</c> tracks across a runtimeconfig.json and its
@@ -234,6 +242,12 @@ internal static class RuntimeOptionsWalk
         public SpecifiedSettings Specified = start.Specified;
         public HostString? Tfm = start.Tfm;
 
+        /// <summary>
+        ///     The policy <c>m_default_settings</c> holds, but for what an <c>applyPatches</c> or
+        ///     <c>rollForwardOnNoCandidateFx</c> does to it.
+        /// </summary>
+        public RollForward DefaultPolicy => RollForward ?? DotnetRuntimeLocator.RollForward.Minor;
+
         public RuntimeOptions Snapshot()
         {
             return new RuntimeOptions([..ConfigProperties], RollForward, SetsLegacyRollForward, Specified, Tfm,
@@ -310,7 +324,8 @@ internal static class RuntimeOptionsWalk
         {
             read.IsFrameworkDependent = true;
             // A lone `framework` is added without looking for its name among those already read.
-            var (framework, failure) = ReadReference(single, false, reader, ref read.Specified, rollForwardVariable);
+            var (framework, failure) = ReadReference(single, false, reader, ref read.Specified, read.DefaultPolicy,
+                rollForwardVariable);
             if (failure is not null) return failure;
             read.Frameworks.Add(framework!);
         }
@@ -319,7 +334,8 @@ internal static class RuntimeOptionsWalk
         {
             read.IsFrameworkDependent = true;
             if (array is not HostJsonValue.Array items) return Unchecked("frameworks", array, "an array");
-            if (ReadArray(items, false, reader, ref read.Specified, rollForwardVariable, read.Frameworks,
+            if (ReadArray(items, false, reader, ref read.Specified, read.DefaultPolicy, rollForwardVariable,
+                    read.Frameworks,
                     [..read.Frameworks.Select(f => f.Name)]) is { } failure)
                 return failure;
         }
@@ -332,8 +348,8 @@ internal static class RuntimeOptionsWalk
             if (included is not HostJsonValue.Array items)
                 return Unchecked("includedFrameworks", included, "an array");
             var includedFrameworks = new List<WalkedFramework>();
-            var failure = ReadArray(items, true, reader, ref read.Specified, rollForwardVariable, includedFrameworks,
-                [..read.IncludedFrameworks]);
+            var failure = ReadArray(items, true, reader, ref read.Specified, read.DefaultPolicy, rollForwardVariable,
+                includedFrameworks, [..read.IncludedFrameworks]);
             read.IncludedFrameworks.AddRange(includedFrameworks.Select(f => f.Name));
             if (failure is not null) return failure;
         }
@@ -346,12 +362,13 @@ internal static class RuntimeOptionsWalk
     ///     <paramref name="read" />, whose names are <paramref name="names" />, or why <c>parse_opts</c> stops.
     /// </summary>
     private static OptionsWalk? ReadArray(HostJsonValue.Array items, bool nameAndVersionOnly, OptionsReader reader,
-        ref SpecifiedSettings specified, string? rollForwardVariable, List<WalkedFramework> read, HashSet<HostString> names)
+        ref SpecifiedSettings specified, RollForward defaultPolicy, string? rollForwardVariable,
+        List<WalkedFramework> read, HashSet<HostString> names)
     {
         foreach (var element in items.Items)
         {
             var (framework, failure) = ReadReference(element, nameAndVersionOnly, reader, ref specified,
-                rollForwardVariable);
+                defaultPolicy, rollForwardVariable);
             if (failure is not null) return failure;
 
             if (reader == OptionsReader.Net7To9 && framework!.Name.Bytes.IsEmpty)
@@ -372,7 +389,8 @@ internal static class RuntimeOptionsWalk
     ///     the name and version.
     /// </summary>
     private static (WalkedFramework? Framework, OptionsWalk? Failure) ReadReference(HostJsonValue element,
-        bool nameAndVersionOnly, OptionsReader reader, ref SpecifiedSettings specified, string? rollForwardVariable)
+        bool nameAndVersionOnly, OptionsReader reader, ref SpecifiedSettings specified, RollForward defaultPolicy,
+        string? rollForwardVariable)
     {
         if (element is not HostJsonValue.Object reference)
             return (null, new OptionsWalk.Undefined(
@@ -408,7 +426,7 @@ internal static class RuntimeOptionsWalk
                 return (null, Unchecked("version", other, "a string", "a framework's "));
         }
 
-        if (nameAndVersionOnly) return (new WalkedFramework(name, version, false), null);
+        if (nameAndVersionOnly) return (new WalkedFramework(name, version, defaultPolicy, false), null);
 
         var setsSettings = false;
 
@@ -438,11 +456,16 @@ internal static class RuntimeOptionsWalk
 
         // Step 4 of runtime_config.cpp: DOTNET_ROLL_FORWARD, which hostfxr reads here, once per reference. Its
         // pal::getenv reports an empty variable as unset.
-        if (!string.IsNullOrEmpty(rollForwardVariable) && DotnetRuntime.ParseRollForwardName(rollForwardVariable) is null)
-            return (null, new OptionsWalk.Invalid(
+        var policy = defaultPolicy;
+        if (!string.IsNullOrEmpty(rollForwardVariable))
+        {
+            if (DotnetRuntime.ParseRollForwardName(rollForwardVariable) is not { } environmentPolicy)
+                return (null, new OptionsWalk.Invalid(
                 $"The environment variable DOTNET_ROLL_FORWARD is '{rollForwardVariable}'. hostfxr accepts exactly the six policy names (Disable, LatestPatch, Minor, LatestMinor, Major, LatestMajor), in any casing but with nothing added, and refuses to launch on anything else."));
+            policy = environmentPolicy;
+        }
 
-        return (new WalkedFramework(name, version, setsSettings), null);
+        return (new WalkedFramework(name, version, policy, setsSettings), null);
     }
 
     /// <summary>
