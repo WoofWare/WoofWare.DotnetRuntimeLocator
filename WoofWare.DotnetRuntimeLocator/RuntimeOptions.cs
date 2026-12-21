@@ -218,7 +218,8 @@ internal static class RuntimeOptionsWalk
         {
             frameworkDependent = true;
             if (array is not HostJsonValue.Array items) return Unchecked("frameworks", array, "an array");
-            if (ReadArray(items, false, reader, ref specified, rollForwardVariable, frameworks) is { } failure)
+            if (ReadArray(items, false, reader, ref specified, rollForwardVariable, frameworks,
+                    [..frameworks.Select(f => f.Name)]) is { } failure)
                 return failure;
         }
 
@@ -229,7 +230,8 @@ internal static class RuntimeOptionsWalk
                     "There is both a `framework` or `frameworks` and an `includedFrameworks`, which hostfxr refuses.");
             if (included is not HostJsonValue.Array items)
                 return Unchecked("includedFrameworks", included, "an array");
-            if (ReadArray(items, true, reader, ref specified, rollForwardVariable, []) is { } failure) return failure;
+            if (ReadArray(items, true, reader, ref specified, rollForwardVariable, [], []) is { } failure)
+                return failure;
         }
 
         return new OptionsWalk.Read(new RuntimeOptions(configProperties as HostJsonValue.Object, policy, legacy, tfm,
@@ -238,10 +240,10 @@ internal static class RuntimeOptionsWalk
 
     /// <summary>
     ///     hostfxr's <c>read_framework_array</c>: each reference of <paramref name="items" />, appended to
-    ///     <paramref name="read" />, or why <c>parse_opts</c> stops.
+    ///     <paramref name="read" />, whose names are <paramref name="names" />, or why <c>parse_opts</c> stops.
     /// </summary>
     private static OptionsWalk? ReadArray(HostJsonValue.Array items, bool nameAndVersionOnly, OptionsReader reader,
-        ref Specified specified, string? rollForwardVariable, List<WalkedFramework> read)
+        ref Specified specified, string? rollForwardVariable, List<WalkedFramework> read, HashSet<HostString> names)
     {
         foreach (var element in items.Items)
         {
@@ -252,8 +254,8 @@ internal static class RuntimeOptionsWalk
             if (reader == OptionsReader.Net7To9 && framework!.Name.Bytes.IsEmpty)
                 return new OptionsWalk.Invalid("A framework reference in an array has no name.");
 
-            if (read.Any(f => f.Name.Equals(framework!.Name)))
-                return new OptionsWalk.Invalid($"The framework '{framework!.Name}' is named more than once.");
+            if (!names.Add(framework!.Name))
+                return new OptionsWalk.Invalid($"The framework '{framework.Name}' is named more than once.");
 
             read.Add(framework!);
         }

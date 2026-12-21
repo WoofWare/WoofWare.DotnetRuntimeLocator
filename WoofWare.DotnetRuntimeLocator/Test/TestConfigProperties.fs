@@ -996,7 +996,8 @@ module TestConfigProperties =
 
         kind |> shouldEqual expected
 
-        if not (OperatingSystem.IsWindows ()) then
+        // A host whose behaviour is undefined, or differs by generation, may do anything, so it is not launched.
+        if expected <> "NotReproducible" && not (OperatingSystem.IsWindows ()) then
             let environment =
                 Option.ofObj rollForward
                 |> Option.map (fun v -> "DOTNET_ROLL_FORWARD", v)
@@ -1135,7 +1136,8 @@ module TestConfigProperties =
                         1, Gen.constant (Some "latestMAJOR")
                         1, Gen.constant (Some "Sideways")
                     ])
-            |> Gen.sampleWithSize 20 60
+            // A fixed seed, so that the guards below hold or fail the same way each run.
+            |> Gen.sampleWithSeed (Rnd (20261221UL, 0x9E3779B97F4A7C15UL)) 20 60
 
         let outcomes =
             cases
@@ -1148,6 +1150,12 @@ module TestConfigProperties =
 
                 let environment =
                     rollForward |> Option.map (fun v -> "DOTNET_ROLL_FORWARD", v) |> Option.toList
+
+                // Any outcome agrees with NotReproducible, so a host is launched only where it can disagree.
+                let hosts =
+                    match ours with
+                    | NotReproducible _ -> []
+                    | _ -> hosts
 
                 for host in hosts do
                     let theirs = launchOrExit host.Muxer environment file
