@@ -1724,6 +1724,65 @@ module TestResolveFrameworks =
         finished |> shouldEqual true
         selection.Result |> Seq.length |> shouldBeGreaterThan 0
 
+    /// hostfxr reads the runtimeconfig.dev.json before the runtimeconfig.json, so a producer which writes them in that
+    /// order, through FIFOs, is not left waiting.
+    [<Test>]
+    let ``the runtimeconfig files are read in hostfxr's order`` () =
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        let main = Path.Combine (dir.Path, "app.runtimeconfig.json")
+        let dev = Path.Combine (dir.Path, "app.runtimeconfig.dev.json")
+
+        for fifo in [ main ; dev ] do
+            use mkfifo = Process.Start ("mkfifo", [ fifo ])
+            mkfifo.WaitForExit ()
+            mkfifo.ExitCode |> shouldEqual 0
+
+        let writer =
+            Threading.Tasks.Task.Run (fun () ->
+                File.WriteAllText (dev, """{"runtimeOptions": {}}""")
+                File.WriteAllText (main, netCoreReference)
+            )
+
+        let selection =
+            Threading.Tasks.Task.Run (fun () ->
+                withHostEnv None None (fun () -> DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer))
+            )
+
+        let finished = selection.Wait (TimeSpan.FromSeconds 30.0)
+
+        if not finished then
+            // Take the dev file, so that the writer goes on to the main file, and the selection reads it.
+            Threading.Tasks.Task
+                .Run(fun () -> File.ReadAllText dev |> ignore<string>)
+                .Wait (TimeSpan.FromSeconds 5.0)
+            |> ignore<bool>
+
+        writer.Wait (TimeSpan.FromSeconds 5.0) |> shouldEqual true
+        finished |> shouldEqual true
+        selection.Result |> Seq.length |> shouldBeGreaterThan 0
+
+    /// A path ending in `/` names a directory, and a `dotnet` executable is not one: executing it fails (ENOTDIR).
+    [<Test>]
+    let ``a dotnet path ending in a slash is not a muxer`` () =
+        use dir = new TempDir ()
+        let appDll = Path.Combine (dir.Path, "app.dll")
+        File.WriteAllText (appDll, "not an assembly")
+        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), netCoreReference)
+
+        for resolve in
+            [
+                fun () ->
+                    DotnetRuntime.SelectForDll (appDll, realMuxer + "/")
+                    |> ignore<Collections.Generic.IReadOnlyList<string>>
+                fun () ->
+                    DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer + "/")
+                    |> ignore<Collections.Generic.IReadOnlyList<ResolvedFramework>>
+            ] do
+            Assert.Throws<FileNotFoundException> (fun () -> withHostEnv None None resolve)
+            |> ignore<FileNotFoundException>
+
     /// The DLL need not exist for `SelectForDll`, and nor need what a symbolic link to it leads to: then the
     /// runtimeconfig is the one beside the path given, named after it.
     [<Test>]

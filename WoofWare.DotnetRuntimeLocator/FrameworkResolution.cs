@@ -142,7 +142,9 @@ public static partial class DotnetRuntime
         // No `dotnet` found: as DotnetEnvironmentInfo.Get does, let hostfxr decide.
         if (dotnetPath == null) return DotnetEnvironmentInfo.GetSpecific(null);
 
-        var muxer = OperatingSystem.IsWindows() ? dotnetPath : RealPath(dotnetPath);
+        // A path ending in a separator names a directory, which an executable is not; RealPath would drop the `/`.
+        var muxer = Path.EndsInDirectorySeparator(dotnetPath) ? null
+            : OperatingSystem.IsWindows() ? dotnetPath : RealPath(dotnetPath);
         if (muxer is null || !File.Exists(muxer))
             throw new FileNotFoundException($"The dotnet executable does not exist: {dotnetPath}", dotnetPath);
         return DotnetEnvironmentInfo.GetSpecific(new FileInfo(muxer));
@@ -458,12 +460,12 @@ public static partial class DotnetRuntime
     {
         var devPath = path.Substring(0, path.Length - ".json".Length) + ".dev.json";
 
-        // Each file is read once: reading is pure here, so the order of the reads does not matter, only the order in
-        // which their outcomes take effect.
-        var main = ReadHostJson(path);
-        if (absentWins && main is HostJsonFile.Absent) return new ConfigForResolution.Absent();
+        // Each file is read once, in hostfxr's order, dev file first: reading may not be pure (a FIFO, say). Whether
+        // the main file exists is asked first, which reads nothing.
+        var (mainReal, mainOutcome) = LocateHostJson(path);
+        if (absentWins && mainOutcome is HostJsonFile.Absent) return new ConfigForResolution.Absent();
 
-        // hostfxr reads the dev file first, and ignores it if it cannot read or parse it.
+        // hostfxr ignores the dev file if it cannot read or parse it.
         HostString? devTfm = null;
         switch (ReadHostJson(devPath))
         {
@@ -496,7 +498,7 @@ public static partial class DotnetRuntime
                 break;
         }
 
-        var config = main switch
+        var config = (mainOutcome ?? ReadLocatedHostJson(mainReal!, path)) switch
         {
             // hostfxr's runtime_config_t::ensure_parsed: "Not existing is not an error."
             HostJsonFile.Absent => new ConfigForResolution.Absent(),
@@ -519,6 +521,17 @@ public static partial class DotnetRuntime
     /// </summary>
     private static HostJsonFile ReadHostJson(string path)
     {
+        var (real, outcome) = LocateHostJson(path);
+        return outcome ?? ReadLocatedHostJson(real!, path);
+    }
+
+    /// <summary>
+    ///     The file hostfxr reads for the JSON at <paramref name="path" />, or, where it reads none, what it makes of
+    ///     that. Exactly one of the two is non-null. Nothing is read.
+    /// </summary>
+    /// <exception cref="NotSupportedException">See <see cref="RealPath" />.</exception>
+    private static (string? Real, HostJsonFile? Outcome) LocateHostJson(string path)
+    {
         // hostfxr asks realpath whether the file exists, and reads a failure (a link to nothing, a component which is
         // not a directory) as the file not existing. realpath follows a link's `..` from the link's target; .NET's
         // ResolveLinkTarget collapses it lexically, so the path is resolved here as realpath resolves it. A path
@@ -526,14 +539,19 @@ public static partial class DotnetRuntime
         // such links to follow.
         var real = OperatingSystem.IsWindows() ? Path.GetFullPath(path) : RealPath(path);
 
-        if (real is null) return new HostJsonFile.Absent();
+        if (real is null) return (null, new HostJsonFile.Absent());
 
         // A directory satisfies realpath; then hostfxr fails to read it.
         if (Directory.Exists(real))
-            return new HostJsonFile.Invalid($"hostfxr cannot read {path}, which is a directory.");
+            return (null, new HostJsonFile.Invalid($"hostfxr cannot read {path}, which is a directory."));
 
-        if (!File.Exists(real)) return new HostJsonFile.Absent();
+        if (!File.Exists(real)) return (null, new HostJsonFile.Absent());
+        return (real, null);
+    }
 
+    /// <summary>What hostfxr reads from <paramref name="real" />, which <see cref="LocateHostJson" /> found for <paramref name="path" />.</summary>
+    private static HostJsonFile ReadLocatedHostJson(string real, string path)
+    {
         byte[] bytes;
         try
         {
