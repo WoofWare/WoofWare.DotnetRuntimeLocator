@@ -1279,6 +1279,7 @@ module TestResolveFrameworks =
     [<TestCase("""{"runtimeOptions": {"tfm": "net8.0", "includedFrameworks": [{"name": "Microsoft.NETCore.App", "version": "8.0.0"}]}}""",
                "",
                TestName = "SelectForDll resolves nothing for a self-contained application")>]
+    [<TestCase("", "InvalidDataException", TestName = "SelectForDll refuses an empty runtimeconfig")>]
     [<TestCase("""{"runtimeOptions": null}""", "", TestName = "SelectForDll resolves nothing for a null runtimeOptions")>]
     // hostfxr's behaviour on these is undefined: it takes the value as a string, or as an object, unchecked.
     [<TestCase("""{"runtimeOptions": {"tfm": null, "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
@@ -1691,77 +1692,74 @@ module TestResolveFrameworks =
         withHostEnv None None (fun () -> selectOurs (Path.Combine (dir.Path, "no-such-dotnet")) appDll)
         |> shouldEqual ""
 
-    /// The application's runtimeconfig.json is read once: from a FIFO, a second read would wait for a second writer.
-    [<Test>]
-    let ``the application's runtimeconfig is read once`` () =
+    /// hostfxr cannot read a FIFO: 7 to 9 cannot find its size, and 10 and later cannot map it. So a FIFO
+    /// runtimeconfig.json is invalid and a FIFO runtimeconfig.dev.json is ignored, and here neither is opened, since
+    /// opening a FIFO waits for a writer.
+    [<TestCase true>]
+    [<TestCase false>]
+    let ``a runtimeconfig FIFO is read as hostfxr reads it`` (isDev : bool) =
         use dir = new TempDir ()
         let appDll = Path.Combine (dir.Path, "app.dll")
         File.WriteAllText (appDll, "not an assembly")
-        let fifo = Path.Combine (dir.Path, "app.runtimeconfig.json")
+        let main = Path.Combine (dir.Path, "app.runtimeconfig.json")
+
+        let fifo, contents =
+            if isDev then
+                File.WriteAllText (main, netCoreReference)
+                // Read, this would be refused: a runtimeconfig.dev.json which affects resolution is not modelled.
+                Path.Combine (dir.Path, "app.runtimeconfig.dev.json"),
+                """{"runtimeOptions": {"rollForward": "Major"}}"""
+            else
+                main, netCoreReference
 
         use mkfifo = Process.Start ("mkfifo", [ fifo ])
         mkfifo.WaitForExit ()
         mkfifo.ExitCode |> shouldEqual 0
 
-        let write () =
-            Threading.Tasks.Task.Run (fun () -> File.WriteAllText (fifo, netCoreReference))
+        /// Run `f`, giving up after `seconds`; a write the reader abandons fails, which is no matter here.
+        let bounded (seconds : float) (f : unit -> unit) : bool =
+            Threading.Tasks.Task
+                .Run(fun () ->
+                    try
+                        f ()
+                    with :? IOException ->
+                        ()
+                )
+                .Wait (TimeSpan.FromSeconds seconds)
 
-        let writer = write ()
-
-        let selection =
-            Threading.Tasks.Task.Run (fun () ->
-                withHostEnv None None (fun () -> DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer))
-            )
-
-        let finished = selection.Wait (TimeSpan.FromSeconds 30.0)
-
-        if not finished then
-            // Release a second read, so that nothing is left waiting; a writer with no reader is abandoned.
-            (write ()).Wait (TimeSpan.FromSeconds 5.0) |> ignore<bool>
-
-        // A writer whose write nobody read is abandoned too.
-        writer.Wait (TimeSpan.FromSeconds 5.0) |> shouldEqual true
-        finished |> shouldEqual true
-        selection.Result |> Seq.length |> shouldBeGreaterThan 0
-
-    /// hostfxr reads the runtimeconfig.dev.json before the runtimeconfig.json, so a producer which writes them in that
-    /// order, through FIFOs, is not left waiting.
-    [<Test>]
-    let ``the runtimeconfig files are read in hostfxr's order`` () =
-        use dir = new TempDir ()
-        let appDll = Path.Combine (dir.Path, "app.dll")
-        File.WriteAllText (appDll, "not an assembly")
-        let main = Path.Combine (dir.Path, "app.runtimeconfig.json")
-        let dev = Path.Combine (dir.Path, "app.runtimeconfig.dev.json")
-
-        for fifo in [ main ; dev ] do
-            use mkfifo = Process.Start ("mkfifo", [ fifo ])
-            mkfifo.WaitForExit ()
-            mkfifo.ExitCode |> shouldEqual 0
-
+        // hostfxr opens the FIFO before it fails to read it, so it needs a writer.
         let writer =
             Threading.Tasks.Task.Run (fun () ->
-                File.WriteAllText (dev, """{"runtimeOptions": {}}""")
-                File.WriteAllText (main, netCoreReference)
+                try
+                    File.WriteAllText (fifo, contents)
+                with :? IOException ->
+                    ()
             )
 
-        let selection =
+        let host = runHost realMuxer appDll None None
+
+        if not (writer.Wait (TimeSpan.FromSeconds 5.0)) then
+            bounded 5.0 (fun () -> File.ReadAllText fifo |> ignore<string>) |> ignore<bool>
+
+        let ours =
             Threading.Tasks.Task.Run (fun () ->
-                withHostEnv None None (fun () -> DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer))
+                resolveOurs realMuxer appDll None None, withHostEnv None None (fun () -> selectOurs realMuxer appDll)
             )
 
-        let finished = selection.Wait (TimeSpan.FromSeconds 30.0)
+        let finished = ours.Wait (TimeSpan.FromSeconds 30.0)
 
         if not finished then
-            // Take the dev file, so that the writer goes on to the main file, and the selection reads it.
-            Threading.Tasks.Task
-                .Run(fun () -> File.ReadAllText dev |> ignore<string>)
-                .Wait (TimeSpan.FromSeconds 5.0)
-            |> ignore<bool>
+            // Give the read a writer, so that nothing is left waiting.
+            bounded 5.0 (fun () -> File.WriteAllText (fifo, contents)) |> ignore<bool>
 
-        writer.Wait (TimeSpan.FromSeconds 5.0) |> shouldEqual true
         finished |> shouldEqual true
-        selection.Result |> Seq.length |> shouldBeGreaterThan 0
+        let resolved, selected = ours.Result
+        assertAgrees host resolved
+
+        if isDev then
+            selected |> shouldContainText netCore
+        else
+            selected |> shouldEqual "InvalidDataException"
 
     /// A path ending in `/` names a directory, and a `dotnet` executable is not one: executing it fails (ENOTDIR).
     [<Test>]
