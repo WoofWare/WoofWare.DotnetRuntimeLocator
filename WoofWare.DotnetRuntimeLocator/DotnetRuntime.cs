@@ -426,7 +426,8 @@ public static partial class DotnetRuntime
     ///         differing only in build metadata, of which it takes the first listed, and a numeric prerelease
     ///         identifier wider than 32 bits, which it compares at full width.
     ///         <see cref="ResolveFrameworksForDll" /> does all of these as hostfxr does. The installation is the one
-    ///         <paramref name="dotnet" /> leads to, found as <see cref="ResolveFrameworksForDll" /> finds it; where the
+    ///         <paramref name="dotnet" /> leads to, found as <see cref="ResolveFrameworksForDll" /> finds it, or where
+    ///         <paramref name="dotnet" /> is null, the one <see cref="DotnetEnvironmentInfo.Get" /> finds; where the
     ///         runtimeconfig names no framework, none is looked for.
     ///     </para>
     /// </remarks>
@@ -458,7 +459,10 @@ public static partial class DotnetRuntime
         // No framework to look for, so no installation to look in.
         if (config.References.Count == 0) return [appDirectory];
 
-        var runtimes = SelectRuntime(config.References, InstallationFor(dotnet));
+        // As before this read runtimeconfigs as hostfxr does, the installation found without a `dotnet` is
+        // DotnetEnvironmentInfo.Get's.
+        var installation = dotnet is null ? DotnetEnvironmentInfo.Get() : InstallationFor(dotnet);
+        var runtimes = SelectRuntime(config.References, installation);
 
         return runtimes.SelectMany(runtime => runtime.Value.Visit(framework => new[] { $"{framework.Path}/{framework.Version}" },
             sdk => [sdk.Path],

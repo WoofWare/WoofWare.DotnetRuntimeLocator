@@ -238,27 +238,7 @@ public record DotnetEnvironmentInfo(
             foreach (var component in path.Split(':'))
             {
                 var dotnet = Path.Combine(component, "dotnet");
-                if (OperatingSystem.IsWindows())
-                {
-                    if (File.Exists(dotnet)) return dotnet;
-                    continue;
-                }
-
-                // A shell runs the file the kernel resolves the entry to, with a `..` after a link stepping up from
-                // where the link leads; File.Exists would collapse the `..` first. An entry which leads nowhere is passed
-                // over, as the shell passes it over; one through more links than realpath follows on every platform is
-                // refused by RealPath, since whether it leads anywhere depends on the platform.
-                var real = DotnetRuntime.RealPath(dotnet);
-                if (real is null || !File.Exists(real)) continue;
-
-                // The shell also passes over a file it may not execute. Whether this process may is decided by which of
-                // the owner, group and other bits apply to it, which .NET does not say; a file with no execute bit at
-                // all is not executable by anyone but root.
-                const UnixFileMode anyExecute =
-                    UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
-                if ((File.GetUnixFileMode(real) & anyExecute) == 0) continue;
-
-                return real;
+                if (File.Exists(dotnet)) return dotnet;
             }
         }
 
@@ -280,9 +260,8 @@ public record DotnetEnvironmentInfo(
     }
 
     /// <summary>
-    ///     The path of the `dotnet` executable <see cref="Get" /> uses, spelled as given in
-    ///     WOOFWARE_DOTNET_LOCATOR_DOTNET_EXE (FileInfo would collapse a <c>..</c> in it without regard to links), or as
-    ///     its realpath where it was found on PATH (except on Windows); or null if none was found.
+    ///     The path of the `dotnet` executable <see cref="Get" /> uses, spelled as found (FileInfo would collapse a
+    ///     <c>..</c> in it without regard to links), or null if none was found.
     /// </summary>
     internal static string? DefaultDotnetExePath()
     {

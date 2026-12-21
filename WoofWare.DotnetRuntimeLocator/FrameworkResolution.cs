@@ -277,7 +277,7 @@ public static partial class DotnetRuntime
     ///     The path runs through more links than <see cref="MaxSymlinksBeforeRefusal" />. realpath fails there with
     ///     ELOOP on some platforms and not others.
     /// </exception>
-    internal static string? RealPath(string path)
+    private static string? RealPath(string path)
     {
         var absolute = Path.IsPathRooted(path) ? path : Path.Combine(Environment.CurrentDirectory, path);
 
@@ -319,8 +319,10 @@ public static partial class DotnetRuntime
                     : Resolve(resolved, target.Split('/', StringSplitOptions.RemoveEmptyEntries));
                 if (followed is null) return null;
 
-                // A target ending in `/` names a directory. glibc's realpath fails (ENOTDIR) when it is not one, and
-                // macOS's resolves it anyway, so there is no one answer to give.
+                // A target ending in `/` names a directory. Where there is nothing there, every realpath fails. Where
+                // there is something other than a directory, glibc's realpath fails (ENOTDIR) and macOS's resolves it
+                // anyway, so there is no one answer to give.
+                if (target.EndsWith('/') && !Directory.Exists(followed) && !File.Exists(followed)) return null;
                 if (target.EndsWith('/') && !Directory.Exists(followed))
                     throw new NotSupportedException(
                         $"Resolving {path} follows the link {next} to '{target}', whose trailing `/` names a directory, but it is not one. realpath fails there on Linux and not on macOS.");

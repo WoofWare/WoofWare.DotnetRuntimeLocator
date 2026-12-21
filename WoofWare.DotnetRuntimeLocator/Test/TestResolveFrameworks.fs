@@ -1635,6 +1635,17 @@ module TestResolveFrameworks =
         DotnetRuntime.RuntimeConfigPathForDll (Path.Combine (link, ".", "app.dll"))
         |> shouldEqual (Path.Combine (link, "app.runtimeconfig.json"))
 
+    /// A link to a missing `missing/` leads nowhere on every platform, so a DLL so named does not exist, and is named
+    /// as given.
+    [<Test>]
+    let ``RuntimeConfigPathForDll names a DLL linking to nothing with a trailing slash as given`` () =
+        use dir = new TempDir ()
+        let link = Path.Combine (dir.Path, "alias.dll")
+        File.CreateSymbolicLink (link, "missing/") |> ignore<FileSystemInfo>
+
+        DotnetRuntime.RuntimeConfigPathForDll link
+        |> shouldEqual (Path.Combine (dir.Path, "alias.runtimeconfig.json"))
+
     /// `SelectForDll` finds the `dotnet` installation as hostfxr's muxer does, from the muxer's realpath, just as it
     /// finds the application.
     [<Test>]
@@ -1663,100 +1674,6 @@ module TestResolveFrameworks =
         |> Seq.map (fun dir -> Path.GetFileName (canonical dir))
         |> List.ofSeq
         |> shouldEqual [ "8.0.1" ]
-
-    /// `ResolveFrameworksForDll` for an application naming Microsoft.NETCore.App, with no `dotnet` given, under this
-    /// PATH, so that it finds the `dotnet` on PATH.
-    let private resolveWithPath (path : string) : Result<int, exn> =
-        use app = new TempDir ()
-        let appDll = Path.Combine (app.Path, "app.dll")
-        File.WriteAllText (appDll, "not an assembly")
-        File.WriteAllText (Path.Combine (app.Path, "app.runtimeconfig.json"), netCoreReference)
-
-        let settings = [ "PATH", Some path ; "WOOFWARE_DOTNET_LOCATOR_DOTNET_EXE", None ]
-
-        let previous =
-            settings
-            |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
-
-        try
-            for name, value in settings do
-                Environment.SetEnvironmentVariable (name, Option.toObj value)
-
-            try
-                withHostEnv None None (fun () -> DotnetRuntime.ResolveFrameworksForDll appDll)
-                |> Seq.length
-                |> Ok
-            with e ->
-                Error e
-        finally
-            for name, value in previous do
-                Environment.SetEnvironmentVariable (name, value)
-
-    /// A directory `link` in a fresh directory `a`, linking to `sub` in a fresh directory `b`, so that lexically
-    /// `link/..` is `a`, but it is `b`.
-    type private LinkUp () =
-        let a = new TempDir ()
-        let b = new TempDir ()
-        let sub = Path.Combine (b.Path, "sub")
-        do Directory.CreateDirectory sub |> ignore<DirectoryInfo>
-        let link = Path.Combine (a.Path, "link")
-        do Directory.CreateSymbolicLink (link, sub) |> ignore<FileSystemInfo>
-
-        member _.A = a.Path
-        member _.B = b.Path
-        member _.UpFromLink = Path.Combine (link, "..")
-
-        interface IDisposable with
-            member _.Dispose () =
-                (a :> IDisposable).Dispose ()
-                (b :> IDisposable).Dispose ()
-
-    /// The `dotnet` on PATH is the one a shell would run: an entry is resolved as the kernel resolves it, a `..` after
-    /// a link stepping up from where the link leads, and an entry which so leads to no `dotnet` is passed over.
-    [<Test>]
-    let ``the dotnet on PATH is found as a shell finds it`` () =
-        use dirs = new LinkUp ()
-        // Lexically `link/..` has a `dotnet`; but it is `b`, which has none.
-        File.CreateSymbolicLink (Path.Combine (dirs.A, "dotnet"), Path.Combine (dirs.B, "no-such-dotnet"))
-        |> ignore<FileSystemInfo>
-
-        match resolveWithPath $"%s{dirs.UpFromLink}:%s{realRoot}" with
-        | Ok count -> count |> shouldBeGreaterThan 0
-        | Error e -> failwith $"expected a resolution, got %O{e}"
-
-    /// A shell passes over a `dotnet` on PATH which is not executable.
-    [<Test>]
-    let ``a dotnet on PATH which is not executable is passed over`` () =
-        use dirs = new LinkUp ()
-        let notExecutable = Path.Combine (dirs.B, "dotnet")
-        File.WriteAllText (notExecutable, "not a muxer")
-        File.SetUnixFileMode (notExecutable, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-
-        match resolveWithPath $"%s{dirs.UpFromLink}:%s{realRoot}" with
-        | Ok count -> count |> shouldBeGreaterThan 0
-        | Error e -> failwith $"expected a resolution, got %O{e}"
-
-    /// A PATH entry through more links than realpath follows on every platform may lead to a `dotnet` on some and not
-    /// others, so it is refused rather than passed over.
-    [<Test>]
-    let ``a PATH entry through too many links is refused`` () =
-        use dir = new TempDir ()
-        let target = Path.Combine (dir.Path, "target")
-        Directory.CreateDirectory target |> ignore<DirectoryInfo>
-
-        File.CreateSymbolicLink (Path.Combine (target, "dotnet"), realMuxer)
-        |> ignore<FileSystemInfo>
-
-        let mutable previous = target
-
-        for i in 1..33 do
-            let link = Path.Combine (dir.Path, $"l%d{i}")
-            Directory.CreateSymbolicLink (link, previous) |> ignore<FileSystemInfo>
-            previous <- link
-
-        match resolveWithPath $"%s{previous}:%s{realRoot}" with
-        | Error (:? NotSupportedException) -> ()
-        | other -> failwith $"expected NotSupportedException, got %A{other}"
 
     /// An application naming no framework needs no installation to answer for, so `SelectForDll` does not look for
     /// one, as `ResolveFrameworksForDll` does not.
