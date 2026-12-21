@@ -142,7 +142,9 @@ public static class ConfigProperties
     ///         refuses as it parses, and elsewhere the runtime decodes in a way not modelled here; a "configProperties"
     ///         which is not an object, on which the host's behaviour is undefined; the property <c>APP_PATHS</c>,
     ///         which from .NET 11 the runtime reads back from its binder, normalised; the property
-    ///         <c>HOST_RUNTIME_CONTRACT</c>, which hostpolicy 8 on set themselves and hostpolicy 7 does not; the property
+    ///         <c>HOST_RUNTIME_CONTRACT</c>, which hostpolicy 8 on set themselves and hostpolicy 7 does not; the
+    ///         properties <c>BUNDLE_PROBE</c>, <c>PINVOKE_OVERRIDE</c> and <c>HOSTPOLICY_EMBEDDED</c>, which for a
+    ///         single-file application hostpolicy 7 and 8 set themselves and later ones do not; the property
     ///         <c>STARTUP_HOOKS</c>, before which the host puts <c>DOTNET_STARTUP_HOOKS</c> from the environment the
     ///         application is launched in; a value elsewhere in "runtimeOptions" of a type the host does not check for,
     ///         on which its behaviour is undefined; and a file which the generations of hostfxr read differently (such
@@ -302,6 +304,10 @@ public static class ConfigProperties
             return ConfigPropertiesResult.NotReproducible(
                 $"This runtimeconfig.json sets the property '{HostRuntimeContractName}'. hostpolicy 8 on set it themselves, and refuse to launch the application; hostpolicy 7 hands it to the runtime. Which runs is decided by the runtime the application runs on.");
 
+        if (names.FirstOrDefault(name => SingleFileHostNames.Any(name.Is)) is { } singleFile)
+            return ConfigPropertiesResult.NotReproducible(
+                $"This runtimeconfig.json sets the property '{singleFile}'. For a single-file application, hostpolicy 7 and 8 set it themselves (the static single-file host, at least), and refuse to launch the application; hostpolicy 9 on hand it to the runtime. Which runs is decided by how the application is deployed and the runtime it runs on.");
+
         if (setsAppPaths && switches.Contains(true))
             return ConfigPropertiesResult.NotReproducible(
                 $"This runtimeconfig.json sets the property '{AppPathsName}', and spells '{SetAppPathsName}' so that whether it is true depends on the generation of hostfxr or on the order of hostpolicy's hash table. Where it is true, the host sets '{AppPathsName}' itself and refuses to launch the application.");
@@ -330,6 +336,13 @@ public static class ConfigProperties
         "APP_CONTEXT_BASE_DIRECTORY", "APP_CONTEXT_DEPS_FILES", "FX_DEPS_FILE", "PROBING_DIRECTORIES",
         "RUNTIME_IDENTIFIER"
     ];
+
+    /// <summary>
+    ///     The names hostpolicy 7 and 8 add after the runtimeconfig's properties for a single-file application:
+    ///     <c>BUNDLE_PROBE</c> for any, and the others from the static single-file host. hostpolicy 9 on add none of
+    ///     them.
+    /// </summary>
+    private static readonly string[] SingleFileHostNames = ["BUNDLE_PROBE", "PINVOKE_OVERRIDE", "HOSTPOLICY_EMBEDDED"];
 
     /// <summary>The property hostpolicy 8 on add after the runtimeconfig's, and which hostpolicy 7 does not add.</summary>
     private const string HostRuntimeContractName = "HOST_RUNTIME_CONTRACT";

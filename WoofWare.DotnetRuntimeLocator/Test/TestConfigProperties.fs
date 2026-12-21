@@ -323,6 +323,21 @@ module TestConfigProperties =
         notReproducible (document """{ "HOST_RUNTIME_CONTRACT": "0x1" }""")
         |> shouldContainText "HOST_RUNTIME_CONTRACT"
 
+    /// For a single-file bundle, hostpolicy 7 and 8 add `BUNDLE_PROBE`, and the static single-file host also
+    /// `PINVOKE_OVERRIDE` and `HOSTPOLICY_EMBEDDED`, after the runtimeconfig's properties, refusing a file which sets
+    /// one; hostpolicy 9 on hand these to the runtime another way. `Parse` knows neither how the application is
+    /// deployed nor which runtime it runs on.
+    [<TestCase("BUNDLE_PROBE")>]
+    [<TestCase("PINVOKE_OVERRIDE")>]
+    [<TestCase("HOSTPOLICY_EMBEDDED")>]
+    let ``what single-file hosts set themselves is not reproduced`` (name : string) =
+        notReproducible (document $"{{ \"%s{name}\": \"0\" }}")
+        |> shouldContainText name
+
+        // A name every host owns is refused all the same.
+        rejected (document $"{{ \"%s{name}\": \"0\", \"FX_DEPS_FILE\": \"forged\" }}")
+        |> shouldContainText "FX_DEPS_FILE"
+
     /// hostpolicy reads the switch, by a case-insensitive name, from the property bag, so from what the value is
     /// written out as; asked for, it adds `APP_PATHS` after the runtimeconfig's properties, and refuses a file which
     /// sets `APP_PATHS` too. Otherwise `APP_PATHS` is the runtimeconfig's, which is not reproduced.
