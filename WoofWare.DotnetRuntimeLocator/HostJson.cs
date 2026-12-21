@@ -71,6 +71,25 @@ internal sealed class HostString : IEquatable<HostString>
     }
 
     /// <summary>
+    ///     Whether this is <paramref name="ascii" /> but for the case of ASCII letters, as <c>strcasecmp</c> compares
+    ///     in the C locale: byte by byte, folding <c>A</c> to <c>Z</c> and nothing else.
+    /// </summary>
+    public bool IsIgnoringAsciiCase(string ascii)
+    {
+        Debug.Assert(ascii.All(char.IsAscii), "the string compared with is ASCII");
+        if (ascii.Length != _bytes.Length) return false;
+        for (var i = 0; i < _bytes.Length; i++)
+            if (FoldAscii(_bytes[i]) != FoldAscii((byte)ascii[i]))
+                return false;
+        return true;
+
+        static byte FoldAscii(byte b)
+        {
+            return b is >= (byte)'A' and <= (byte)'Z' ? (byte)(b + ('a' - 'A')) : b;
+        }
+    }
+
+    /// <summary>
     ///     This string up to its first NUL: what the host keeps when it copies the string out of the document as a
     ///     C string. Bytes after a NUL may be all that stopped it being UTF-8, so this is cut before decoding.
     /// </summary>

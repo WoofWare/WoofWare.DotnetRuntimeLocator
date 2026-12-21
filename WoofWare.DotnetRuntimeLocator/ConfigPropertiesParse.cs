@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Unicode;
 
@@ -116,9 +117,16 @@ public static class ConfigProperties
     ///         a "rollForwardOnNoCandidateFx" anywhere in the file, an "additionalProbingPaths" which is neither a
     ///         string nor an array, a framework named twice, "includedFrameworks" beside "framework" or "frameworks",
     ///         and, where there is a framework reference, a DOTNET_ROLL_FORWARD which names no policy. Whether the host
-    ///         then finds the frameworks the file names is not checked. Nor is a property whose name the host sets
-    ///         itself, such as <c>TRUSTED_PLATFORM_ASSEMBLIES</c>, though the host refuses to launch an application
-    ///         whose runtimeconfig.json sets one.
+    ///         then finds the frameworks the file names is not checked.
+    ///     </para>
+    ///     <para>
+    ///         hostpolicy, which comes with the runtime the application runs on, puts some properties in the property
+    ///         bag itself, and refuses to launch an application whose runtimeconfig.json sets one of them:
+    ///         <c>TRUSTED_PLATFORM_ASSEMBLIES</c>, <c>NATIVE_DLL_SEARCH_DIRECTORIES</c>,
+    ///         <c>PLATFORM_RESOURCE_ROOTS</c>, <c>APP_CONTEXT_BASE_DIRECTORY</c>, <c>APP_CONTEXT_DEPS_FILES</c>,
+    ///         <c>FX_DEPS_FILE</c>, <c>PROBING_DIRECTORIES</c> and <c>RUNTIME_IDENTIFIER</c>, compared exactly; and
+    ///         <c>APP_PATHS</c>, where the property <c>Microsoft.NETCore.DotNetHostPolicy.SetAppPaths</c>, in any
+    ///         casing of ASCII letters, is <c>true</c>, in any casing. This reproduces hostpolicy 7 to 11.
     ///     </para>
     ///     <para>
     ///         This is not the whole property bag: the host adds its own properties, and those of the frameworks the
@@ -134,6 +142,9 @@ public static class ConfigProperties
     ///         refuses as it parses, and elsewhere the runtime decodes in a way not modelled here; a "configProperties"
     ///         which is not an object, on which the host's behaviour is undefined; the property <c>APP_PATHS</c>,
     ///         which from .NET 11 the runtime reads back from its binder, normalised; the property
+    ///         <c>HOST_RUNTIME_CONTRACT</c>, which hostpolicy 8 on set themselves and hostpolicy 7 does not; the
+    ///         properties <c>BUNDLE_PROBE</c>, <c>PINVOKE_OVERRIDE</c> and <c>HOSTPOLICY_EMBEDDED</c>, which for a
+    ///         single-file application hostpolicy 7 and 8 set themselves and later ones do not; the property
     ///         <c>STARTUP_HOOKS</c>, before which the host puts <c>DOTNET_STARTUP_HOOKS</c> from the environment the
     ///         application is launched in; a value elsewhere in "runtimeOptions" of a type the host does not check for,
     ///         on which its behaviour is undefined; and a file which the generations of hostfxr read differently (such
@@ -215,6 +226,8 @@ public static class ConfigProperties
             }
         }
 
+        if (HostsOwn(names, occurrences) is { } hostsOwn) return hostsOwn;
+
         var properties = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var name in names)
         {
@@ -254,6 +267,88 @@ public static class ConfigProperties
 
         return ConfigPropertiesResult.Properties(new ReadOnlyDictionary<string, string>(properties));
     }
+
+    /// <summary>
+    ///     hostpolicy's <c>hostpolicy_context_t::initialize</c>, which puts its own properties in the property bag,
+    ///     adds the runtimeconfig's after them, and then adds more of its own, refusing to launch the application where
+    ///     <c>coreclr_property_bag_t::add</c> finds a name already there: the refusal, or the reason the outcome is not
+    ///     reproduced, for the properties <paramref name="names" />, which occur as <paramref name="occurrences" />
+    ///     says; or null where hostpolicy takes them.
+    /// </summary>
+    /// <remarks>
+    ///     hostpolicy comes with the runtime the application runs on, which <see cref="Parse(byte[], string)" /> does
+    ///     not know, so this reproduces hostpolicy 7 to 11, and answers only where they agree. The refusal comes before
+    ///     the runtime sees any property, so it stands whatever the runtime would have made of the others.
+    /// </remarks>
+    private static ConfigPropertiesResult? HostsOwn(IReadOnlyList<HostString> names,
+        IReadOnlyDictionary<HostString, (HostJsonValue First, HostJsonValue Last, int Count)> occurrences)
+    {
+        var claimed = names.Where(name => HostOwnedNames.Any(name.Is)).Select(name => name.Text!).ToList();
+
+        // hostpolicy reads the switch from the property bag, by a name it compares with strcasecmp. The last spelling
+        // it visits decides, in the order of a hash table, so the switch is known to be on only where every spelling,
+        // under every generation of hostfxr (which keep different ones of a repeated name), asks for it.
+        var setsAppPaths = names.Any(name => name.Is(AppPathsName));
+        var switches = names.Where(name => name.IsIgnoringAsciiCase(SetAppPathsName))
+            .SelectMany(name => new[] { occurrences[name].First, occurrences[name].Last })
+            .Select(AsksForAppPaths)
+            .Distinct()
+            .ToList();
+        if (setsAppPaths && switches is [true]) claimed.Add(AppPathsName);
+
+        if (claimed.Count > 0)
+            return ConfigPropertiesResult.HostWouldReject(
+                $"This runtimeconfig.json sets {string.Join(", ", claimed.Select(name => $"'{name}'"))}, which the host sets itself{(claimed.Contains(AppPathsName) ? $" ('{AppPathsName}' because '{SetAppPathsName}' is true)" : "")}. hostpolicy refuses to launch the application, with LibHostDuplicateProperty: \"It is invalid to specify values for properties populated by the hosting layer in the application's .runtimeconfig.json\".");
+
+        if (names.Any(name => name.Is(HostRuntimeContractName)))
+            return ConfigPropertiesResult.NotReproducible(
+                $"This runtimeconfig.json sets the property '{HostRuntimeContractName}'. hostpolicy 8 on set it themselves, and refuse to launch the application; hostpolicy 7 hands it to the runtime. Which runs is decided by the runtime the application runs on.");
+
+        if (names.FirstOrDefault(name => SingleFileHostNames.Any(name.Is)) is { } singleFile)
+            return ConfigPropertiesResult.NotReproducible(
+                $"This runtimeconfig.json sets the property '{singleFile}'. For a single-file application, hostpolicy 7 and 8 set it themselves (the static single-file host, at least), and refuse to launch the application; hostpolicy 9 on hand it to the runtime. Which runs is decided by how the application is deployed and the runtime it runs on.");
+
+        if (setsAppPaths && switches.Contains(true))
+            return ConfigPropertiesResult.NotReproducible(
+                $"This runtimeconfig.json sets the property '{AppPathsName}', and spells '{SetAppPathsName}' so that whether it is true depends on the generation of hostfxr or on the order of hostpolicy's hash table. Where it is true, the host sets '{AppPathsName}' itself and refuses to launch the application.");
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Whether hostpolicy reads <paramref name="value" />, the value of a spelling of the SetAppPaths switch, as
+    ///     true: whether the string it is in the property bag is <c>true</c> to <c>strcasecmp</c>.
+    /// </summary>
+    private static bool AsksForAppPaths(HostJsonValue value)
+    {
+        // Anything other than a string or a boolean is written out as JSON which is not `true` in any casing.
+        return value is HostJsonValue.Boolean { Value: true } ||
+               value is HostJsonValue.String { Value: var s } && s.TruncatedAtNul().IsIgnoringAsciiCase("true");
+    }
+
+    /// <summary>
+    ///     The names hostpolicy 7 to 11 put in the property bag before the runtimeconfig's properties, compared
+    ///     exactly.
+    /// </summary>
+    private static readonly string[] HostOwnedNames =
+    [
+        "TRUSTED_PLATFORM_ASSEMBLIES", "NATIVE_DLL_SEARCH_DIRECTORIES", "PLATFORM_RESOURCE_ROOTS",
+        "APP_CONTEXT_BASE_DIRECTORY", "APP_CONTEXT_DEPS_FILES", "FX_DEPS_FILE", "PROBING_DIRECTORIES",
+        "RUNTIME_IDENTIFIER"
+    ];
+
+    /// <summary>
+    ///     The names hostpolicy 7 and 8 add after the runtimeconfig's properties for a single-file application:
+    ///     <c>BUNDLE_PROBE</c> for any, and the others from the static single-file host. hostpolicy 9 on add none of
+    ///     them.
+    /// </summary>
+    private static readonly string[] SingleFileHostNames = ["BUNDLE_PROBE", "PINVOKE_OVERRIDE", "HOSTPOLICY_EMBEDDED"];
+
+    /// <summary>The property hostpolicy 8 on add after the runtimeconfig's, and which hostpolicy 7 does not add.</summary>
+    private const string HostRuntimeContractName = "HOST_RUNTIME_CONTRACT";
+
+    /// <summary>The switch which makes hostpolicy add <see cref="AppPathsName" /> after the runtimeconfig's properties.</summary>
+    private const string SetAppPathsName = "Microsoft.NETCore.DotNetHostPolicy.SetAppPaths";
 
     /// <summary>The property the runtime's binder reads as the application's paths.</summary>
     private const string AppPathsName = "APP_PATHS";
