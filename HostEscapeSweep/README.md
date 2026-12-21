@@ -3,7 +3,7 @@
 Regenerates `WoofWare.DotnetRuntimeLocator/Test/host-escape-sweep.json`, the fixture recording what
 a real .NET host does to a `configProperties` value on its way to `AppContext.GetData`.
 
-`ConfigProperties.ToHostString` has to reproduce the host's JSON writer exactly, and that writer's
+`ConfigProperties.Parse` has to reproduce the host's JSON writer exactly, and that writer's
 escaping policy is not documented anywhere we can cite — it is rapidjson's, reached through
 hostpolicy. So rather than infer it, we measure it, and the test suite replays every observation.
 This tool produces those observations.

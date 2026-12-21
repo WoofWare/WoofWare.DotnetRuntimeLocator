@@ -79,7 +79,11 @@ public sealed class ConfigPropertiesResult
     }
 }
 
-public static partial class ConfigProperties
+/// <summary>
+///     Helpers for the "configProperties" section of a runtimeconfig.json file: the runtime knobs which the .NET host
+///     hands to the runtime at process startup, and which managed code reads back through <c>System.AppContext</c>.
+/// </summary>
+public static class ConfigProperties
 {
     /// <summary>
     ///     Read the "configProperties" of a runtimeconfig.json file as the .NET host on this platform reads them: the
