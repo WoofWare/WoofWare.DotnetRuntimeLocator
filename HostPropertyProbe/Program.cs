@@ -32,6 +32,7 @@ internal static class Program
                     ?? throw new InvalidOperationException("AppContext.s_dataStore is null");
 
         var output = new StringBuilder();
+        output.Append("runtime ").Append(Environment.Version.Major).Append('\n');
         foreach (var (name, value) in store.OrderBy(kvp => kvp.Key, StringComparer.Ordinal))
         {
             if (value is not string text)

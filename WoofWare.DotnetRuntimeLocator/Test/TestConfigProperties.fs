@@ -244,6 +244,15 @@ module TestConfigProperties =
         readOk (document """{ "app_paths": "a", "APP_PATHS_": "b" }""")
         |> shouldEqual (Map.ofList [ "app_paths", "a" ; "APP_PATHS_", "b" ])
 
+    /// The host puts `DOTNET_STARTUP_HOOKS` from its environment before `STARTUP_HOOKS`.
+    [<Test>]
+    let ``STARTUP_HOOKS is not reproduced, though other spellings of it are ordinary properties`` () =
+        notReproducible (document """{ "STARTUP_HOOKS": "/hook.dll" }""")
+        |> shouldContainText "DOTNET_STARTUP_HOOKS"
+
+        readOk (document """{ "startup_hooks": "a" }""")
+        |> shouldEqual (Map.ofList [ "startup_hooks", "a" ])
+
     // ------------------------------------------------------------------
     // The file around the properties.
     // ------------------------------------------------------------------
@@ -627,7 +636,17 @@ module TestConfigProperties =
 
     /// What the real host `muxer` puts in the property bag of an application with this runtimeconfig.json, besides
     /// the properties it sets itself; or None if it does not launch the application.
-    let private hostBag (muxer : string) (file : byte[]) : Map<string, string> option =
+    /// What the probe found: the major version of the runtime the host chose, and the property bag, less the
+    /// properties the host sets itself.
+    type private Launched =
+        {
+            Runtime : int
+            Bag : Map<string, string>
+        }
+
+    /// What the real host `muxer` does with an application with this runtimeconfig.json, launched with these
+    /// environment variables and none of the host's own; or None if it does not launch the application.
+    let private launch (muxer : string) (environment : (string * string) list) (file : byte[]) : Launched option =
         let dir =
             Path.Combine (Path.GetTempPath (), "locator-properties-" + Path.GetRandomFileName ())
 
@@ -647,6 +666,9 @@ module TestConfigProperties =
                 if name.StartsWith "DOTNET_" || name.StartsWith "COREHOST_" then
                     psi.Environment.Remove name |> ignore<bool>
 
+            for name, value in environment do
+                psi.Environment.[name] <- value
+
             use proc = Process.Start psi
             let stdout = proc.StandardOutput.ReadToEndAsync ()
             let stderr = proc.StandardError.ReadToEndAsync ()
@@ -664,17 +686,34 @@ module TestConfigProperties =
 
                 None
             else
-                stdout.Result.Split ('\n', StringSplitOptions.RemoveEmptyEntries)
-                |> Seq.map (fun line ->
-                    match line.Split ' ' with
-                    | [| name ; value |] -> fromHex name, fromHex value
-                    | _ -> failwith $"unrecognised probe output: %s{line}"
-                )
-                |> Seq.filter (fun (name, _) -> not (hostNames.Contains name))
-                |> Map.ofSeq
-                |> Some
+                match
+                    stdout.Result.Split ('\n', StringSplitOptions.RemoveEmptyEntries)
+                    |> List.ofArray
+                with
+                | runtime :: properties when runtime.StartsWith "runtime " ->
+                    let bag =
+                        properties
+                        |> Seq.map (fun line ->
+                            match line.Split ' ' with
+                            | [| name ; value |] -> fromHex name, fromHex value
+                            | _ -> failwith $"unrecognised probe output: %s{line}"
+                        )
+                        |> Seq.filter (fun (name, _) -> not (hostNames.Contains name))
+                        |> Map.ofSeq
+
+                    Some
+                        {
+                            Runtime = int (runtime.Substring "runtime ".Length)
+                            Bag = bag
+                        }
+                | _ -> failwith $"unrecognised probe output:\n%s{stdout.Result}"
         finally
             Directory.Delete (dir, true)
+
+    /// The property bag of an application with this runtimeconfig.json, launched by the real host `muxer`, less the
+    /// properties the host sets itself; or None if it does not launch the application.
+    let private hostBag (muxer : string) (file : byte[]) : Map<string, string> option =
+        launch muxer [] file |> Option.map _.Bag
 
     /// Values with no doubles in them, which are not reproduced, so that a document is checked against the hosts.
     let private genOracleValue : Gen<Json> =
@@ -793,12 +832,29 @@ module TestConfigProperties =
         let file = utf8 (document """{ "APP_PATHS": "/tmp:/bin:" }""")
 
         for host in probeHosts.Force () do
-            // Each of these hosts runs the runtime of its own major version.
-            let expected =
-                if host.Reader = HostJsonReader.Net11 then
-                    "/tmp:/bin"
-                else
-                    "/tmp:/bin:"
+            match launch host.Muxer [] file with
+            | Some launched ->
+                let expected = if launched.Runtime >= 11 then "/tmp:/bin" else "/tmp:/bin:"
 
-            (host.HostFxrVersion, hostBag host.Muxer file)
-            |> shouldEqual (host.HostFxrVersion, Some (Map.ofList [ "APP_PATHS", expected ]))
+                (launched.Runtime, launched.Bag)
+                |> shouldEqual (launched.Runtime, Map.ofList [ "APP_PATHS", expected ])
+            | None -> failwith $"hostfxr %s{host.HostFxrVersion} did not launch the probe"
+
+    /// The reason `STARTUP_HOOKS` is not reproduced. The hooks are never run: the runtime is told not to.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts put DOTNET_STARTUP_HOOKS before STARTUP_HOOKS`` () =
+        let file =
+            utf8 (document """{ "STARTUP_HOOKS": "ConfigHook", "System.StartupHookProvider.IsSupported": false }""")
+
+        for host in probeHosts.Force () do
+            let bag (environment : (string * string) list) =
+                match launch host.Muxer environment file with
+                | Some launched -> launched.Bag.TryFind "STARTUP_HOOKS"
+                | None -> failwith $"hostfxr %s{host.HostFxrVersion} did not launch the probe"
+
+            (host.HostFxrVersion, bag [])
+            |> shouldEqual (host.HostFxrVersion, Some "ConfigHook")
+
+            (host.HostFxrVersion, bag [ "DOTNET_STARTUP_HOOKS", "EnvHook" ])
+            |> shouldEqual (host.HostFxrVersion, Some "EnvHook:ConfigHook")
