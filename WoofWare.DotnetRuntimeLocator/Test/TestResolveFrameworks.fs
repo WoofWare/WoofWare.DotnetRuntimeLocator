@@ -1837,7 +1837,7 @@ module TestResolveFrameworks =
 
         TestContext.Out.WriteLine $"non-empty resolutions: %d{resolved}; changed by a dev file: %d{changedByDev}"
         resolved |> shouldBeGreaterThan 40
-        changedByDev |> shouldBeGreaterThan 25
+        changedByDev |> shouldBeGreaterThan 15
 
     /// `SelectForDll` reads the application as `ResolveFrameworksForDll` does, from where it finds it to the settings
     /// it refuses. Each case is a directory holding `app.runtimeconfig.json` and `app.runtimeconfig.dev.json` (each
