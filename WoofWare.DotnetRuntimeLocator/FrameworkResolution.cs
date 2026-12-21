@@ -494,10 +494,10 @@ public static partial class DotnetRuntime
                 break;
             case HostJsonFile.Invalid invalid:
                 // hostfxr has read the dev file by now, and its behaviour on that may already be undefined.
-                return RuntimeOptionsWalk.Walk(devRoot, null, environment.RollForward) is OptionsWalk.Read
+                return RuntimeOptionsWalk.DevFileIsDefined(devRoot, environment.RollForward)
                     ? new ConfigForResolution.Invalid(invalid.Reason)
                     : new ConfigForResolution.Unsupported(
-                        $"{invalid.Reason.TrimEnd('.')}; but what hostfxr makes of {devPath}, which it reads first, is not modelled.");
+                        $"{invalid.Reason.TrimEnd('.')}; but hostfxr's behaviour on {devPath}, which it reads first, is undefined.");
             case HostJsonFile.Unknowable unknowable:
                 return new ConfigForResolution.Unsupported(unknowable.Reason);
             case HostJsonFile.Parsed parsed:

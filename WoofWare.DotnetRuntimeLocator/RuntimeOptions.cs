@@ -153,6 +153,17 @@ internal static class RuntimeOptionsWalk
         }
     }
 
+    /// <summary>
+    ///     Whether hostfxr's behaviour on the runtimeconfig.dev.json whose root is <paramref name="devRoot" /> (null
+    ///     where there is none it can read) is defined in every generation: what matters where hostfxr then cannot
+    ///     read the runtimeconfig.json, which it refuses whatever it held from the dev file.
+    /// </summary>
+    public static bool DevFileIsDefined(HostJsonValue.Object? devRoot, string? rollForwardVariable)
+    {
+        return Walk(devRoot, null, rollForwardVariable, OptionsReader.Net7To9) is not OptionsWalk.Undefined &&
+               Walk(devRoot, null, rollForwardVariable, OptionsReader.Net10To11) is not OptionsWalk.Undefined;
+    }
+
     /// <summary>What differs between <paramref name="old" /> and <paramref name="current" />, as a phrase.</summary>
     private static string Differences(RuntimeOptions old, RuntimeOptions current)
     {

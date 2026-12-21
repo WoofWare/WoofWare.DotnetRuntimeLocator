@@ -492,6 +492,13 @@ module TestConfigProperties =
         | NotReproducible _ -> ()
         | other -> failwith $"expected NotReproducible, but got %A{other}"
 
+        // The generations hold different references after this dev file, but neither is undefined, and both then
+        // refuse the runtimeconfig.json.
+        match readPair (Some "}{") (Some """{ "runtimeOptions": { "framework": { "name": "A" } } }""") with
+        | HostWouldReject _ -> ()
+        | other -> failwith $"expected HostWouldReject, but got %A{other}"
+
+
     /// hostfxr 7 to 9 keep a reference with no version; hostfxr 10 on fail the runtimeconfig.dev.json there, which is
     /// ignored, so both go on to read the runtimeconfig.json holding different references.
     [<Test>]
@@ -1763,3 +1770,21 @@ module TestConfigProperties =
             | _ -> false
         )
         |> shouldBeGreaterThan 10
+
+    /// The real hosts refuse a runtimeconfig.json they cannot parse, after a runtimeconfig.dev.json which leaves the
+    /// generations holding different references but is not undefined to either.
+    [<Test>]
+    [<Platform(Exclude = "Win")>]
+    let ``the real hosts refuse an unparseable runtimeconfig.json after a dev file the generations read differently``
+        ()
+        =
+        for host in probeHosts.Force () do
+            let theirs =
+                launchWithDevOrExit
+                    host.Muxer
+                    []
+                    (utf8 "}{")
+                    (Some (utf8 """{ "runtimeOptions": { "framework": { "name": "A" } } }"""))
+
+            (host.HostFxrVersion, theirs)
+            |> shouldEqual (host.HostFxrVersion, Error invalidConfigFile)

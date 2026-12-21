@@ -234,11 +234,11 @@ public static class ConfigProperties
                     break;
                 case HostJsonParse.Rejected rejected:
                     // The host has read the dev file by now, and its behaviour on that may already be undefined.
-                    return RuntimeOptionsWalk.Walk(devRoot, null, rollForwardVariable) is OptionsWalk.Read
+                    return RuntimeOptionsWalk.DevFileIsDefined(devRoot, rollForwardVariable)
                         ? ConfigPropertiesResult.HostWouldReject(
                             $"The host cannot read this runtimeconfig.json: {rejected.Reason}")
                         : ConfigPropertiesResult.NotReproducible(
-                            $"The host cannot read this runtimeconfig.json ({rejected.Reason.TrimEnd('.')}), but what it makes of the runtimeconfig.dev.json, which it reads first, is not reproduced.");
+                            $"The host cannot read this runtimeconfig.json ({rejected.Reason.TrimEnd('.')}), but its behaviour on the runtimeconfig.dev.json, which it reads first, is undefined.");
                 case HostJsonParse.Unknowable unknowable:
                     return ConfigPropertiesResult.NotReproducible(unknowable.Reason);
                 case var other:
