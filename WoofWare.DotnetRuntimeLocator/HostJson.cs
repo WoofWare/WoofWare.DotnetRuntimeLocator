@@ -5,7 +5,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
-using System.Runtime.CompilerServices;
 using System.Buffers.Binary;
 using System.IO;
 using System.Text;
@@ -688,7 +687,7 @@ internal static class HostJson
             }
 
             // kParseStopWhenDoneFlag: nothing after the first value is read.
-            return ParseValue(1);
+            return ParseValue();
         }
 
         private byte Peek()
@@ -773,8 +772,163 @@ internal static class HostJson
             }
         }
 
-        /// <param name="depth">How many containers deep this value would be if it is one: the root is at 1.</param>
-        private HostJsonValue? ParseValue(int depth)
+        /// <summary>A container whose end has not been read yet.</summary>
+        private abstract class OpenContainer
+        {
+            /// <summary>The character which ends it.</summary>
+            public abstract char End { get; }
+
+            /// <summary>rapidjson's error where a value in it is followed by neither a comma nor its end.</summary>
+            public abstract string MissingComma { get; }
+
+            /// <summary>Add the value which has just been read.</summary>
+            public abstract void Add(HostJsonValue value);
+
+            /// <summary>The finished container. Nothing may be added after this.</summary>
+            public abstract HostJsonValue Finish();
+        }
+
+        private sealed class OpenObject : OpenContainer
+        {
+            private readonly List<KeyValuePair<HostString, HostJsonValue>> _members = [];
+
+            /// <summary>The name of the member whose value comes next, once it has been read.</summary>
+            public HostString? Name { private get; set; }
+
+            public override char End => '}';
+            public override string MissingComma => "Missing a comma or '}' after an object member.";
+
+            public override void Add(HostJsonValue value)
+            {
+                Debug.Assert(Name is not null, "a member's name is read before its value");
+                _members.Add(new KeyValuePair<HostString, HostJsonValue>(Name, value));
+                Name = null;
+            }
+
+            public override HostJsonValue Finish()
+            {
+                return new HostJsonValue.Object(_members);
+            }
+        }
+
+        private sealed class OpenArray : OpenContainer
+        {
+            private readonly List<HostJsonValue> _items = [];
+
+            public override char End => ']';
+            public override string MissingComma => "Missing a comma or ']' after an array element.";
+
+            public override void Add(HostJsonValue value)
+            {
+                _items.Add(value);
+            }
+
+            public override HostJsonValue Finish()
+            {
+                return new HostJsonValue.Array(_items);
+            }
+        }
+
+        /// <summary>
+        ///     Read one value, and everything in it. The host does this by recursion; this keeps the containers it is
+        ///     inside on the heap instead, so that the answer does not depend on how much stack the caller has left.
+        /// </summary>
+        private HostJsonValue? ParseValue()
+        {
+            var open = new Stack<OpenContainer>();
+
+            while (true)
+            {
+                HostJsonValue? value;
+                if (Peek() is (byte)'{' or (byte)'[')
+                {
+                    if (open.Count == MaxDepth)
+                    {
+                        _stoppedUnknowable =
+                            $"The document nests more than {MaxDepth} deep. The host parses by recursion with no limit of its own, so whether it reads this or runs out of stack depends on the host; this library refuses to guess.";
+                        return null;
+                    }
+
+                    OpenContainer container = Take() == '{' ? new OpenObject() : new OpenArray();
+
+                    SkipWhitespaceAndComments();
+                    if (Failed) return null;
+
+                    if (!Consume(container.End))
+                    {
+                        if (!ParseMemberName(container)) return null;
+                        open.Push(container);
+                        continue;
+                    }
+
+                    value = container.Finish();
+                }
+                else
+                {
+                    value = ParseScalar();
+                    if (Failed) return null;
+                }
+
+                // Put the finished value in the container it is in, and finish each container which ends after it.
+                while (true)
+                {
+                    if (!open.TryPeek(out var container)) return value;
+                    container.Add(value!);
+
+                    SkipWhitespaceAndComments();
+                    if (Failed) return null;
+
+                    if (Consume(','))
+                    {
+                        SkipWhitespaceAndComments();
+                        if (Failed) return null;
+                        if (!ParseMemberName(container)) return null;
+                        break;
+                    }
+
+                    if (!Consume(container.End))
+                    {
+                        Error(container.MissingComma, _pos);
+                        return null;
+                    }
+
+                    value = open.Pop().Finish();
+                }
+            }
+        }
+
+        /// <summary>
+        ///     Where <paramref name="container" /> is an object, read up to the value of its next member. Returns
+        ///     whether the parse can go on.
+        /// </summary>
+        private bool ParseMemberName(OpenContainer container)
+        {
+            if (container is not OpenObject obj) return true;
+
+            if (Peek() != '"')
+            {
+                Error("Missing a name for object member.", _pos);
+                return false;
+            }
+
+            obj.Name = ParseString();
+            if (Failed) return false;
+
+            SkipWhitespaceAndComments();
+            if (Failed) return false;
+
+            if (!Consume(':'))
+            {
+                Error("Missing a colon after a name of object member.", _pos);
+                return false;
+            }
+
+            SkipWhitespaceAndComments();
+            return !Failed;
+        }
+
+        /// <summary>Read a value which is not a container.</summary>
+        private HostJsonValue? ParseScalar()
         {
             switch (Peek())
             {
@@ -784,8 +938,6 @@ internal static class HostJson
                 case (byte)'"':
                     var s = ParseString();
                     return s is null ? null : new HostJsonValue.String(s);
-                case (byte)'{': return ParseObject(depth);
-                case (byte)'[': return ParseArray(depth);
                 default: return ParseNumber();
             }
         }
@@ -801,124 +953,6 @@ internal static class HostJson
                 }
 
             return value;
-        }
-
-        private bool EnterContainer(int depth)
-        {
-            if (depth > MaxDepth)
-            {
-                _stoppedUnknowable =
-                    $"The document nests more than {MaxDepth} deep. The host parses by recursion with no limit of its own, so whether it reads this or runs out of stack depends on the host; this library refuses to guess.";
-                return false;
-            }
-
-            // This reader recurses as the host's does, so it must not run its own caller out of stack.
-            if (!RuntimeHelpers.TryEnsureSufficientExecutionStack())
-            {
-                _stoppedUnknowable =
-                    $"The document nests {depth} deep, and this thread ran short of stack reading it, so this library gives no answer for it.";
-                return false;
-            }
-
-            return true;
-        }
-
-        private HostJsonValue? ParseObject(int depth)
-        {
-            if (!EnterContainer(depth)) return null;
-            Take();
-
-            var members = new List<KeyValuePair<HostString, HostJsonValue>>();
-
-            SkipWhitespaceAndComments();
-            if (Failed) return null;
-
-            if (Consume('}')) return new HostJsonValue.Object(members);
-
-            while (true)
-            {
-                if (Peek() != '"')
-                {
-                    Error("Missing a name for object member.", _pos);
-                    return null;
-                }
-
-                var name = ParseString();
-                if (Failed) return null;
-
-                SkipWhitespaceAndComments();
-                if (Failed) return null;
-
-                if (!Consume(':'))
-                {
-                    Error("Missing a colon after a name of object member.", _pos);
-                    return null;
-                }
-
-                SkipWhitespaceAndComments();
-                if (Failed) return null;
-
-                var value = ParseValue(depth + 1);
-                if (Failed) return null;
-
-                members.Add(new KeyValuePair<HostString, HostJsonValue>(name!, value!));
-
-                SkipWhitespaceAndComments();
-                if (Failed) return null;
-
-                switch (Peek())
-                {
-                    case (byte)',':
-                        Take();
-                        SkipWhitespaceAndComments();
-                        if (Failed) return null;
-                        break;
-                    case (byte)'}':
-                        Take();
-                        return new HostJsonValue.Object(members);
-                    default:
-                        Error("Missing a comma or '}' after an object member.", _pos);
-                        return null;
-                }
-            }
-        }
-
-        private HostJsonValue? ParseArray(int depth)
-        {
-            if (!EnterContainer(depth)) return null;
-            Take();
-
-            var items = new List<HostJsonValue>();
-
-            SkipWhitespaceAndComments();
-            if (Failed) return null;
-
-            if (Consume(']')) return new HostJsonValue.Array(items);
-
-            while (true)
-            {
-                var value = ParseValue(depth + 1);
-                if (Failed) return null;
-                items.Add(value!);
-
-                SkipWhitespaceAndComments();
-                if (Failed) return null;
-
-                if (Consume(','))
-                {
-                    SkipWhitespaceAndComments();
-                    if (Failed) return null;
-                }
-                else if (Consume(']'))
-                {
-                    return new HostJsonValue.Array(items);
-                }
-                else
-                {
-                    Error("Missing a comma or ']' after an array element.", _pos);
-                    return null;
-                }
-            }
         }
 
         /// <summary>rapidjson's <c>ParseHex4</c>.</summary>

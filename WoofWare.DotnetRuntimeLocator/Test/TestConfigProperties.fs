@@ -669,7 +669,7 @@ module TestConfigProperties =
         String.replicate depth "[" + "1" + String.replicate depth "]"
 
     [<Test>]
-    let ``a value nested as deep as the reader goes is written out, on an ordinary stack`` () =
+    let ``a value nested as deep as the reader goes is written out, on a small stack`` () =
         // The value sits three below the root: the root, runtimeOptions and configProperties.
         let depth = HostJson.MaxDepth - 3
         let mutable result = None
@@ -684,8 +684,7 @@ module TestConfigProperties =
                         with e ->
                             Some (Error (string e))
                 ),
-                // .NET's default, which is what the reader needs at that depth.
-                1536 * 1024
+                128 * 1024
             )
 
         thread.Start ()
