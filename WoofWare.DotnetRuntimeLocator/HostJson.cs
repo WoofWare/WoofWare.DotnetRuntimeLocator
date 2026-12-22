@@ -13,11 +13,12 @@ using System.Text.Unicode;
 namespace WoofWare.DotnetRuntimeLocator;
 
 /// <summary>
-///     Which of the .NET host's two builds of its JSON reader to reproduce. They differ in one respect: on Windows
-///     the host converts every string to UTF-16 as it parses, and so refuses a document holding a string which is not
-///     UTF-8; elsewhere it keeps a string's bytes as they are, whatever they are.
+///     The platform a .NET host runs on, as far as it decides how the host reads a runtimeconfig file. On Windows the
+///     host converts every string to UTF-16 as it parses, and so refuses a file holding a string which is not UTF-8,
+///     and its older versions may end the file at a Ctrl-Z; elsewhere it keeps a string's bytes as they are, whatever
+///     they are.
 /// </summary>
-internal enum HostPlatform
+public enum HostPlatform
 {
     /// <summary>Linux, macOS and the other Unixes: strings are copied byte for byte.</summary>
     Unix,

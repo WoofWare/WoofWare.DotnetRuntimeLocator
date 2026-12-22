@@ -24,8 +24,6 @@ module TestConfigProperties =
 
     let private utf8 (s : string) : byte[] = Text.Encoding.UTF8.GetBytes s
 
-    let private pageSize = 4096
-
     /// `ConfigPropertiesResult` as an F# value, which compares structurally.
     type private Read =
         | Properties of Map<string, string>
@@ -40,7 +38,8 @@ module TestConfigProperties =
         )
 
     let private readAs (platform : HostPlatform) (file : byte[]) : Read =
-        ConfigProperties.Parse (file, null, null, platform, pageSize) |> ofResult
+        ConfigProperties.Parse (file, DevRuntimeConfig.Absent, null, platform)
+        |> ofResult
 
     /// What both platforms make of `file`, which must agree.
     let private read (file : byte[]) : Read =
@@ -399,10 +398,13 @@ module TestConfigProperties =
     /// What both platforms make of this runtimeconfig.json and runtimeconfig.dev.json (each None where there is none),
     /// which must agree.
     let private readPair (main : string option) (dev : string option) : Read =
-        let bytes = Option.map utf8 >> Option.toObj
+        let dev =
+            match dev with
+            | None -> DevRuntimeConfig.Absent
+            | Some dev -> DevRuntimeConfig.Of (utf8 dev)
 
         let readOn platform =
-            ConfigProperties.Parse (bytes main, bytes dev, null, platform, pageSize)
+            ConfigProperties.Parse (main |> Option.map utf8 |> Option.toObj, dev, null, platform)
             |> ofResult
 
         let unix = readOn HostPlatform.Unix
@@ -515,7 +517,7 @@ module TestConfigProperties =
         let dev = Array.append (Array.create 4095 (byte ' ')) (utf8 "{")
 
         match
-            ConfigProperties.Parse (utf8 (single "\"v\""), dev, null, HostPlatform.Unix, pageSize)
+            ConfigProperties.Parse (utf8 (single "\"v\""), DevRuntimeConfig.Of dev, null, HostPlatform.Unix)
             |> ofResult
         with
         | NotReproducible reason -> reason |> shouldContainText "runtimeconfig.dev.json"
@@ -854,7 +856,7 @@ module TestConfigProperties =
         Check.One (Config.QuickThrowOnFailure.WithMaxTest 2000, Prop.forAll (Arb.fromGen gen) property)
 
     [<Test>]
-    let ``the public Parse reads as this platform's host does`` () =
+    let ``Parse given no platform reads as this platform's host does`` () =
         let file =
             withRaw "{ \"runtimeOptions\": { \"configProperties\": { \"P\": \"a" notUtf8 "b\" } } }"
 
@@ -863,6 +865,32 @@ module TestConfigProperties =
         ConfigProperties.Parse (file, DevRuntimeConfig.Absent, null)
         |> ofResult
         |> shouldEqual expected
+
+    /// The runtimeconfig.dev.json is read as the given platform's host reads it, too: here, on Windows the host cannot
+    /// read it, and so ignores it.
+    [<Test>]
+    let ``the platform decides how the runtimeconfig.dev.json is read`` () =
+        let dev =
+            withRaw "{ \"runtimeOptions\": { \"configProperties\": { \"Q\": \"a" notUtf8 "b\" } } }"
+            |> DevRuntimeConfig.Of
+
+        let readOn platform =
+            ConfigProperties.Parse (utf8 (single "\"v\""), dev, null, platform) |> ofResult
+
+        readOn HostPlatform.Windows
+        |> shouldEqual (Properties (Map.ofList [ "P", "v" ]))
+
+        match readOn HostPlatform.Unix with
+        | NotReproducible _ -> ()
+        | other -> failwith $"expected NotReproducible, but got %A{other}"
+
+    [<Test>]
+    let ``a platform which is not one is an argument error`` () =
+        Assert.Throws<ArgumentOutOfRangeException> (fun () ->
+            ConfigProperties.Parse (utf8 (single "\"v\""), DevRuntimeConfig.Absent, null, enum<HostPlatform> 2)
+            |> ignore<ConfigPropertiesResult>
+        )
+        |> ignore<ArgumentOutOfRangeException>
 
     // ------------------------------------------------------------------
     // The real hosts.
@@ -1283,7 +1311,7 @@ module TestConfigProperties =
         let rollForward = if rollForward = "" then null else rollForward
 
         let ours =
-            ConfigProperties.Parse (file, null, rollForward, HostPlatform.Unix, pageSize)
+            ConfigProperties.Parse (file, DevRuntimeConfig.Absent, rollForward, HostPlatform.Unix)
             |> ofResult
 
         let kind =
@@ -1354,7 +1382,7 @@ module TestConfigProperties =
         let main = withOptions (mainMembers.Replace ("NETCORE", netCore))
 
         let ours =
-            ConfigProperties.Parse (main, dev, null, HostPlatform.Unix, pageSize)
+            ConfigProperties.Parse (main, DevRuntimeConfig.Of dev, null, HostPlatform.Unix)
             |> ofResult
 
         match ours, expected with
@@ -1383,7 +1411,7 @@ module TestConfigProperties =
         let file = withOptions members
 
         match
-            ConfigProperties.Parse (file, null, null, HostPlatform.Unix, pageSize)
+            ConfigProperties.Parse (file, DevRuntimeConfig.Absent, null, HostPlatform.Unix)
             |> ofResult
         with
         | NotReproducible reason -> reason |> shouldContainText "hostfxr 7 to 9"
@@ -1509,7 +1537,7 @@ module TestConfigProperties =
                 let file = withOptions (String.Join (", ", members))
 
                 let ours =
-                    ConfigProperties.Parse (file, null, Option.toObj rollForward, HostPlatform.Unix, pageSize)
+                    ConfigProperties.Parse (file, DevRuntimeConfig.Absent, Option.toObj rollForward, HostPlatform.Unix)
                     |> ofResult
 
                 let environment =
@@ -1586,7 +1614,7 @@ module TestConfigProperties =
 
             let ours =
                 match
-                    ConfigProperties.Parse (file, null, null, HostPlatform.Unix, pageSize)
+                    ConfigProperties.Parse (file, DevRuntimeConfig.Absent, null, HostPlatform.Unix)
                     |> ofResult
                 with
                 | HostWouldReject _ -> true
@@ -1734,7 +1762,7 @@ module TestConfigProperties =
             cases
             |> Array.Parallel.map (fun (dev, main) ->
                 let ours =
-                    ConfigProperties.Parse (main, dev, null, HostPlatform.Unix, pageSize)
+                    ConfigProperties.Parse (main, DevRuntimeConfig.Of dev, null, HostPlatform.Unix)
                     |> ofResult
 
                 let hosts =

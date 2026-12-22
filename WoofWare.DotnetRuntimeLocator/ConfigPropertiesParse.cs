@@ -193,25 +193,39 @@ public static class ConfigProperties
     public static ConfigPropertiesResult Parse(byte[]? runtimeConfig, DevRuntimeConfig devRuntimeConfig,
         string? rollForwardVariable)
     {
-        ArgumentNullException.ThrowIfNull(devRuntimeConfig);
-        // The host's page size need not be this process's (an x64 host under Rosetta has 4 KiB pages where the arm64
-        // one has 16 KiB), so read as if pages were the smallest any platform has: see FrameworkResolution.
-        return Parse(runtimeConfig, devRuntimeConfig.Contents, rollForwardVariable, HostJson.CurrentPlatform,
-            HostJson.SmallestPageSize);
+        return Parse(runtimeConfig, devRuntimeConfig, rollForwardVariable, HostJson.CurrentPlatform);
     }
 
     /// <summary>
-    ///     <see cref="Parse(byte[], DevRuntimeConfig, string)" />, with the runtimeconfig.dev.json's contents (null
-    ///     where there is none), as the host reads the files on <paramref name="platform" />, with pages of
-    ///     <paramref name="pageSize" /> bytes.
+    ///     <see cref="Parse(byte[], DevRuntimeConfig, string)" />, but as the .NET host on
+    ///     <paramref name="platform" /> reads the files, rather than the host on this one. The answer depends on the
+    ///     arguments alone, and on nothing about the machine or process this runs in.
     /// </summary>
-    internal static ConfigPropertiesResult Parse(byte[]? runtimeConfig, byte[]? devRuntimeConfig,
-        string? rollForwardVariable, HostPlatform platform, int pageSize)
+    /// <param name="runtimeConfig">
+    ///     The whole contents of the runtimeconfig.json, or null where there is none. This is not modified or kept.
+    /// </param>
+    /// <param name="devRuntimeConfig">The runtimeconfig.dev.json beside it, which the host reads first.</param>
+    /// <param name="rollForwardVariable">
+    ///     The value of the environment variable DOTNET_ROLL_FORWARD in the environment the application is launched
+    ///     in, or null where it is unset.
+    /// </param>
+    /// <param name="platform">The platform the host runs on.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="platform" /> is not a platform.</exception>
+    public static ConfigPropertiesResult Parse(byte[]? runtimeConfig, DevRuntimeConfig devRuntimeConfig,
+        string? rollForwardVariable, HostPlatform platform)
     {
+        ArgumentNullException.ThrowIfNull(devRuntimeConfig);
+        if (platform is not (HostPlatform.Unix or HostPlatform.Windows))
+            throw new ArgumentOutOfRangeException(nameof(platform), platform, "This is not a platform.");
+
+        // The host's page size need not be this process's (an x64 host under Rosetta has 4 KiB pages where the arm64
+        // one has 16 KiB), so read as if pages were the smallest any platform has: see FrameworkResolution.
+        const int pageSize = HostJson.SmallestPageSize;
+
         // hostfxr's runtime_config_t::ensure_parsed: the dev file first, ignored where it cannot be parsed.
         HostJsonValue.Object? devRoot = null;
-        if (devRuntimeConfig is not null)
-            switch (HostJson.Parse(devRuntimeConfig, platform, pageSize))
+        if (devRuntimeConfig.Contents is { } devContents)
+            switch (HostJson.Parse(devContents, platform, pageSize))
             {
                 case HostJsonParse.Parsed parsed:
                     devRoot = parsed.Root;

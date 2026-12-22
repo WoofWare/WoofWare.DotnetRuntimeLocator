@@ -1,5 +1,6 @@
 WoofWare.DotnetRuntimeLocator.ConfigProperties inherit obj
 WoofWare.DotnetRuntimeLocator.ConfigProperties.Parse [static method]: (System.Byte [], WoofWare.DotnetRuntimeLocator.DevRuntimeConfig, string) -> WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult
+WoofWare.DotnetRuntimeLocator.ConfigProperties.Parse [static method]: (System.Byte [], WoofWare.DotnetRuntimeLocator.DevRuntimeConfig, string, WoofWare.DotnetRuntimeLocator.HostPlatform) -> WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult
 WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult inherit obj
 WoofWare.DotnetRuntimeLocator.ConfigPropertiesResult.Visit [method]: (System.Func<System.Collections.Generic.IReadOnlyDictionary<string, string>, 'TRet>, System.Func<string, 'TRet>, System.Func<string, 'TRet>) -> 'TRet
 WoofWare.DotnetRuntimeLocator.DevRuntimeConfig inherit obj
@@ -57,6 +58,10 @@ WoofWare.DotnetRuntimeLocator.DotnetRuntime inherit obj
 WoofWare.DotnetRuntimeLocator.DotnetRuntime.ResolveFrameworksForDll [static method]: (string, string) -> WoofWare.DotnetRuntimeLocator.ResolvedFramework System.Collections.Generic.IReadOnlyList
 WoofWare.DotnetRuntimeLocator.DotnetRuntime.RuntimeConfigPathForDll [static method]: string -> string
 WoofWare.DotnetRuntimeLocator.DotnetRuntime.SelectForDll [static method]: (string, string) -> string System.Collections.Generic.IReadOnlyList
+WoofWare.DotnetRuntimeLocator.HostPlatform inherit System.Enum
+WoofWare.DotnetRuntimeLocator.HostPlatform.Unix [static field]: WoofWare.DotnetRuntimeLocator.HostPlatform = Unix
+WoofWare.DotnetRuntimeLocator.HostPlatform.value__ [field]: int
+WoofWare.DotnetRuntimeLocator.HostPlatform.Windows [static field]: WoofWare.DotnetRuntimeLocator.HostPlatform = Windows
 WoofWare.DotnetRuntimeLocator.ResolvedFramework inherit obj, implements WoofWare.DotnetRuntimeLocator.ResolvedFramework System.IEquatable
 WoofWare.DotnetRuntimeLocator.ResolvedFramework..ctor [constructor]: (string, string, string)
 WoofWare.DotnetRuntimeLocator.ResolvedFramework.<Clone>$ [method]: unit -> WoofWare.DotnetRuntimeLocator.ResolvedFramework
