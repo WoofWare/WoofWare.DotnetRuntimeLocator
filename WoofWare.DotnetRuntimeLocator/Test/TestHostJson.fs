@@ -1006,58 +1006,59 @@ module TestHostJson =
         complete.Length |> shouldEqual 4096
         ourOutcome HostPlatform.Unix complete |> shouldEqual Outcome.Parsed
 
-    /// The deepest nesting the reader vouches for is read, and the generations compared, on a thread with .NET's
-    /// default stack size.
+    /// What the reader makes of a file does not depend on how much stack its caller has left, up to the deepest
+    /// nesting it vouches for and past it.
     [<Test>]
-    let ``nesting to the deepest vouched for is read on an ordinary stack`` () =
-        let file =
-            utf8 (
-                "{\"k\": "
-                + String.replicate (HostJson.MaxDepth - 1) "{\"k\": "
-                + "1"
-                + String.replicate (HostJson.MaxDepth - 1) "}"
-                + "}"
-            )
+    let ``the reader gives the same answer whatever the stack`` () =
+        let depth = HostJson.MaxDepth - 1
 
-        let mutable outcome = None
+        let files =
+            [
+                utf8 "{\"k\": true}"
+                utf8 (String.replicate depth "{\"k\": " + "{}" + String.replicate depth "}")
+                utf8 ("{\"k\": " + String.replicate depth "[" + String.replicate depth "]" + "}")
+                utf8 (
+                    String.replicate (depth / 2) "{\"k\": ["
+                    + "1"
+                    + String.replicate (depth / 2) "]}"
+                )
+                utf8 (String.replicate HostJson.MaxDepth "[" + String.replicate HostJson.MaxDepth "]")
+                utf8 (
+                    String.replicate (depth + 1) "{\"k\": "
+                    + "{}"
+                    + String.replicate (depth + 1) "}"
+                )
+            ]
 
-        let thread =
-            Threading.Thread (
-                (fun () -> outcome <- Some (HostJson.Parse (file, HostPlatform.Unix, pageSize))),
-                1536 * 1024
-            )
+        let outcomesOn (kib : int) : Outcome list =
+            let mutable parses = []
 
-        thread.Start ()
-        thread.Join ()
+            let thread =
+                Threading.Thread (
+                    (fun () ->
+                        parses <-
+                            files
+                            |> List.map (fun file -> HostJson.Parse (file, HostPlatform.Unix, pageSize))
+                    ),
+                    kib * 1024
+                )
 
-        match outcome with
-        | Some (:? HostJsonParse.Parsed) -> ()
-        | other -> failwith $"expected a parse, got %O{other}"
+            thread.Start ()
+            thread.Join ()
+            parses |> List.map outcomeOfParse
 
-    /// However little stack the caller has left, the reader gives an answer rather than overflowing it: where it runs
-    /// short, it says so.
-    [<TestCase(96)>]
-    [<TestCase(160)>]
-    [<TestCase(256)>]
-    let ``the reader does not overflow a small stack`` (kib : int) =
-        let file =
-            utf8 (String.replicate HostJson.MaxDepth "[" + String.replicate HostJson.MaxDepth "]")
+        let expected =
+            [
+                Outcome.Parsed
+                Outcome.Parsed
+                Outcome.Parsed
+                Outcome.Parsed
+                Outcome.NotAnObject
+                Outcome.Unknowable
+            ]
 
-        let mutable outcome = None
-
-        let thread =
-            Threading.Thread (
-                (fun () -> outcome <- Some (HostJson.Parse (file, HostPlatform.Unix, pageSize))),
-                kib * 1024
-            )
-
-        thread.Start ()
-        thread.Join ()
-
-        match outcome with
-        | Some (:? HostJsonParse.Rejected as r) -> r.Reason |> shouldContainText "expects a JSON object"
-        | Some (:? HostJsonParse.Unknowable as u) -> u.Reason |> shouldContainText "stack"
-        | other -> failwith $"unexpected outcome %O{other}"
+        for kib in [ 96 ; 160 ; 256 ; 1536 ] do
+            outcomesOn kib |> shouldEqual expected
 
     /// rapidjson converts a 64-bit unsigned integer to a double with the C++ compiler's conversion, which rounds once,
     /// to nearest with ties to even; .NET's own parsing of the decimal is the oracle for that.
