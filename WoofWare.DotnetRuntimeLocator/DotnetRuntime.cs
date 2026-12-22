@@ -147,20 +147,60 @@ public static partial class DotnetRuntime
         };
     }
 
+    /// <summary>
+    ///     <paramref name="references" /> with those to one framework reconciled into one, as hostfxr's
+    ///     <c>read_framework</c> does. One file cannot name a framework twice, but a <c>framework</c> may name one which
+    ///     the runtimeconfig.dev.json also names. Each framework comes where the last reference to it does, since
+    ///     hostfxr moves a framework to the end whenever it meets another reference to it.
+    /// </summary>
+    /// <exception cref="InvalidDataException">
+    ///     Two references to one framework cannot both be satisfied, or hostfxr would give up reconciling them.
+    /// </exception>
+    private static IReadOnlyList<FrameworkReference> ReconcileByName(IReadOnlyList<FrameworkReference> references)
+    {
+        var reconciled = new List<FrameworkReference>();
+        foreach (var reference in references)
+        {
+            var existing =
+                reconciled.FindIndex(r => string.Equals(r.Name, reference.Name, StringComparison.Ordinal));
+            if (existing < 0)
+            {
+                reconciled.Add(reference);
+                continue;
+            }
+
+            var merged = Reconcile(reference, reconciled[existing]);
+            reconciled.RemoveAt(existing);
+            reconciled.Add(merged);
+        }
+
+        // hostfxr starts again whenever a reference changes the one it resolved the framework by, so it settles only
+        // on one which none of them changes. Versions differing only in build metadata replace each other for ever.
+        foreach (var reference in references)
+        {
+            var settled = reconciled.Single(r => string.Equals(r.Name, reference.Name, StringComparison.Ordinal));
+            if (Reconcile(reference, settled) != settled)
+                throw new InvalidDataException(
+                    $"Framework '{reference.Name}' is referenced at version '{reference.Requested.Version}' and at version '{settled.Requested.Version}', which differ only in build metadata. hostfxr restarts its framework resolution for each in turn until it gives up, so it would refuse to launch the application.");
+        }
+
+        return reconciled;
+    }
+
     /// <returns>For each of <paramref name="references" />, the resolved place in which to find that framework.</returns>
     private static IReadOnlyDictionary<string, DotnetRuntimeSelection> SelectRuntime(
         IReadOnlyList<FrameworkReference> references, DotnetEnvironmentInfo env)
     {
-        // hostfxr refuses a runtimeconfig which names one framework twice, so the names are distinct.
-        return references.ToDictionary(
-            reference => reference.Name,
-            reference =>
-            {
-                var installed = ResolveAgainstInstalled(reference.Name, reference.Requested, reference.Policy,
-                    reference.PreferRelease, env);
-                return installed is null ? new DotnetRuntimeSelection() : new DotnetRuntimeSelection(installed);
-            },
-            StringComparer.Ordinal);
+        var selections = new Dictionary<string, DotnetRuntimeSelection>(StringComparer.Ordinal);
+        foreach (var reference in ReconcileByName(references))
+        {
+            var installed = ResolveAgainstInstalled(reference.Name, reference.Requested, reference.Policy,
+                reference.PreferRelease, env);
+            selections.Add(reference.Name,
+                installed is null ? new DotnetRuntimeSelection() : new DotnetRuntimeSelection(installed));
+        }
+
+        return selections;
     }
 
     /// <summary>
@@ -427,7 +467,8 @@ public static partial class DotnetRuntime
     /// <exception cref="ArgumentException"><paramref name="dllPath" /> does not end in ".dll".</exception>
     /// <exception cref="FileNotFoundException">The DLL's runtimeconfig.json does not exist.</exception>
     /// <exception cref="InvalidDataException">
-    ///     hostfxr would refuse the runtimeconfig.json as invalid, or DOTNET_ROLL_FORWARD is not a policy name.
+    ///     hostfxr would refuse the runtimeconfig.json as invalid, or DOTNET_ROLL_FORWARD is not a policy name; or the
+    ///     runtimeconfig.dev.json and the runtimeconfig.json name one framework in ways which cannot both be satisfied.
     /// </exception>
     /// <exception cref="NotSupportedException">
     ///     A setting which <see cref="ResolveFrameworksForDll" /> does not model is in effect, in the runtimeconfig

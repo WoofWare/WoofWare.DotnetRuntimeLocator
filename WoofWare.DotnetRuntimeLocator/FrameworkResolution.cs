@@ -22,14 +22,6 @@ public static partial class DotnetRuntime
     private const int MaxFrameworkResolveRetries = 100;
 
     /// <summary>
-    ///     The <c>runtimeOptions</c> properties which make a runtimeconfig.dev.json affect framework resolution.
-    /// </summary>
-    private static readonly string[] DevResolutionProperties =
-    [
-        "rollForward", "applyPatches", "rollForwardOnNoCandidateFx", "framework", "frameworks", "includedFrameworks"
-    ];
-
-    /// <summary>
     ///     Given a .NET executable DLL, identify the frameworks which hostfxr would resolve to run it, in hostfxr's
     ///     order.
     /// </summary>
@@ -40,6 +32,8 @@ public static partial class DotnetRuntime
     ///         <c>&lt;name&gt;.runtimeconfig.json</c> is read, and the frameworks it names (its base frameworks) are
     ///         resolved in turn. Two references to one framework are reconciled as hostfxr reconciles them, restarting
     ///         the walk when a later reference asks for a higher version than an earlier one was resolved at.
+    ///         Each runtimeconfig.json is read together with any runtimeconfig.dev.json beside it, which hostfxr reads
+    ///         first and whose framework references and <c>rollForward</c> count too.
     ///         Runtimeconfig files are read as hostfxr reads them: byte for byte with the rules of the host's own JSON
     ///         reader in hostfxr 7 to 11, so property names are case-sensitive, the first of two equal names counts, and
     ///         comments are allowed.
@@ -62,8 +56,7 @@ public static partial class DotnetRuntime
     ///         Some settings hostfxr honours are not modelled, and are refused with
     ///         <see cref="NotSupportedException" /> rather than ignored: <c>applyPatches</c> and
     ///         <c>rollForwardOnNoCandidateFx</c>; <c>rollForward</c> on an individual framework reference;
-    ///         DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX and DOTNET_DISABLE_RUNTIME_VERSIONS; a runtimeconfig.dev.json
-    ///         which sets a roll-forward setting or names frameworks; multi-level lookup,
+    ///         DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX and DOTNET_DISABLE_RUNTIME_VERSIONS; multi-level lookup,
     ///         which hostfxr may do on Windows for an application targeting a .NET before 7; two installed versions of
     ///         the chosen framework which differ only in build metadata; a version (requested, or installed for a
     ///         framework whose versions hostfxr ranks) with a numeric prerelease identifier wider than 32 bits; a link
@@ -456,8 +449,7 @@ public static partial class DotnetRuntime
     /// <param name="path">The runtimeconfig.json.</param>
     /// <param name="absentWins">
     ///     Whether a missing runtimeconfig.json is <see cref="ConfigForResolution.Absent" /> whatever the
-    ///     runtimeconfig.dev.json says. Otherwise the dev file is read as hostfxr reads it, and can make the answer
-    ///     <see cref="ConfigForResolution.Unsupported" />.
+    ///     runtimeconfig.dev.json says. Otherwise the answer is what hostfxr reads from the dev file alone.
     /// </param>
     /// <param name="environment">The environment the application is launched in.</param>
     private static ConfigForResolution ReadConfigForResolution(string path, bool absentWins,
@@ -476,13 +468,8 @@ public static partial class DotnetRuntime
         {
             case HostJsonFile.Unknowable unknowable:
                 return new ConfigForResolution.Unsupported(unknowable.Reason);
-            case HostJsonFile.Parsed { Root: var root }:
-                if (root.FirstMember("runtimeOptions") is HostJsonValue.Object devOptions)
-                    foreach (var name in DevResolutionProperties)
-                        if (devOptions.FirstMember(name) is not null)
-                            return new ConfigForResolution.Unsupported(
-                                $"The runtimeconfig.dev.json at {devPath} sets `{name}`, which affects framework resolution, and this library does not model a runtimeconfig.dev.json.");
-                devRoot = root;
+            case HostJsonFile.Parsed parsedDev:
+                devRoot = parsedDev.Root;
                 break;
         }
 
@@ -666,19 +653,12 @@ public static partial class DotnetRuntime
         // hostfxr reads the file at all.
         if (options.SetsLegacyRollForward)
             return new ConfigForResolution.Unsupported(
-                $"The runtimeconfig at {path} sets `applyPatches` or `rollForwardOnNoCandidateFx`, which hostfxr honours and this library does not model.");
-
-        var policy = options.RollForward ?? RollForward.Minor;
-        // The walk refuses a DOTNET_ROLL_FORWARD which names no policy wherever it reads a reference.
-        var environmentPolicy = string.IsNullOrEmpty(environment.RollForward)
-            ? null
-            : ParseRollForwardName(environment.RollForward);
+                $"The runtimeconfig at {path} (or its runtimeconfig.dev.json) sets `applyPatches` or `rollForwardOnNoCandidateFx`, which hostfxr honours and this library does not model.");
 
         var references = new List<FrameworkReference>();
         foreach (var framework in options.Frameworks)
         {
-            var (reference, failure) =
-                ParseReference(framework, environmentPolicy ?? policy, environment.ToPrerelease, path);
+            var (reference, failure) = ParseReference(framework, environment.ToPrerelease, path);
             if (failure is not null) return failure;
             references.Add(reference!);
         }
@@ -688,36 +668,36 @@ public static partial class DotnetRuntime
     }
 
     /// <summary>
-    ///     The reference which hostfxr makes from <paramref name="framework" />, which it read with the effective
-    ///     policy <paramref name="policy" />; or why this library does not model resolving it.
+    ///     The reference which hostfxr makes from <paramref name="framework" />, which it read from the runtimeconfig at
+    ///     <paramref name="path" /> or its runtimeconfig.dev.json; or why this library does not model resolving it.
     /// </summary>
     private static (FrameworkReference? Reference, ConfigForResolution? Failure) ParseReference(
-        WalkedFramework framework, RollForward policy, bool toPrerelease, string path)
+        WalkedFramework framework, bool toPrerelease, string path)
     {
         if (framework.Name.Text is not { } name)
             return (null, new ConfigForResolution.Unsupported(
-                $"The runtimeconfig at {path} has a framework name which is not UTF-8, which hostfxr reads into a path in a way this library does not model."));
+                $"The runtimeconfig at {path} (or its runtimeconfig.dev.json) has a framework name which is not UTF-8, which hostfxr reads into a path in a way this library does not model."));
         // hostfxr puts the name into a path, so a name which is itself a path finds whatever directory it leads to.
         if (name.IndexOfAny(['/', '\\']) >= 0 || name is "" or "." or "..")
             return (null, new ConfigForResolution.Unsupported(
-                $"The runtimeconfig at {path} names the framework '{name}', which hostfxr reads as a path, and this library does not model that."));
+                $"The runtimeconfig at {path} (or its runtimeconfig.dev.json) names the framework '{name}', which hostfxr reads as a path, and this library does not model that."));
 
         if (framework.SetsRollForwardSettings)
             return (null, new ConfigForResolution.Unsupported(
-                $"The runtimeconfig at {path} sets `rollForward`, `applyPatches` or `rollForwardOnNoCandidateFx` on its reference to framework '{name}', which hostfxr honours and this library does not model."));
+                $"The runtimeconfig at {path} (or its runtimeconfig.dev.json) sets `rollForward`, `applyPatches` or `rollForwardOnNoCandidateFx` on its reference to framework '{name}', which hostfxr honours and this library does not model."));
 
         // hostfxr ignores a failure to parse the version, and goes on with an empty one.
         var version = framework.Version.Text;
         var parsedVersion = version is null ? null : FxVersion.ParseOrNull(version);
         if (parsedVersion is null)
             return (null, new ConfigForResolution.Unsupported(
-                $"The runtimeconfig at {path} has the version '{framework.Version}' of framework '{name}', which does not parse, and hostfxr's resolution of it is not modelled."));
+                $"The runtimeconfig at {path} (or its runtimeconfig.dev.json) has the version '{framework.Version}' of framework '{name}', which does not parse, and hostfxr's resolution of it is not modelled."));
 
         if (HasWidePrereleaseIdentifier(parsedVersion))
             return (null, new ConfigForResolution.Unsupported(WidePrereleaseRefusal(version!)));
 
-        return (FrameworkReference.Of(name, new RequestedFramework(version!, parsedVersion), policy, toPrerelease),
-            null);
+        return (FrameworkReference.Of(name, new RequestedFramework(version!, parsedVersion), framework.Policy,
+            toPrerelease), null);
     }
 
     /// <summary>

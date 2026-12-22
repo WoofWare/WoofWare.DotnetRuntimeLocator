@@ -230,6 +230,9 @@ module TestResolveFrameworks =
     let private invalidConfigFile = 0x93
     let private frameworkCompatFailure = 0x9c
 
+    /// `FrameworkCompatRetry`, which hostfxr exits with when it gives up restarting its walk.
+    let private frameworkCompatRetry = 0x9d
+
     /// Fail unless our answer is hostfxr's: the same frameworks in the same order, with the same names, versions
     /// and directories; or a failure where hostfxr failed, of the kind hostfxr reported.
     let private assertAgrees (host : HostOutcome) (ours : Result<Found list, exn>) : unit =
@@ -240,7 +243,12 @@ module TestResolveFrameworks =
         | HostOutcome.Failed code, Error e ->
             match e with
             | :? DirectoryNotFoundException when code = frameworkMissingFailure -> ()
-            | :? InvalidDataException when code = invalidConfigFile || code = frameworkCompatFailure -> ()
+            | :? InvalidDataException when
+                code = invalidConfigFile
+                || code = frameworkCompatFailure
+                || code = frameworkCompatRetry
+                ->
+                ()
             | _ -> failwith $"hostfxr failed with exit code 0x%x{code}, and we failed with a mismatched %O{e}"
         | HostOutcome.Resolved expected, Error e -> failwith $"hostfxr resolved %A{expected}, but we threw %O{e}"
         | HostOutcome.Failed code, Ok actual ->
@@ -394,6 +402,15 @@ module TestResolveFrameworks =
             // read it.
             File.WriteAllText (Path.Combine (appDir, "app.dll"), "not an assembly")
             File.WriteAllBytes (Path.Combine (appDir, "app.runtimeconfig.json"), appConfig)
+
+        /// Give the application, once populated, a runtimeconfig.dev.json holding `contents`.
+        member _.WriteAppDevConfig (contents : string) : unit =
+            File.WriteAllText (Path.Combine (appDir, "app.runtimeconfig.dev.json"), contents)
+
+        /// Give the installed framework `name` at `version`, once populated, a runtimeconfig.dev.json holding
+        /// `contents`.
+        member _.WriteFrameworkDevConfig (name : string) (version : string) (contents : string) : unit =
+            File.WriteAllText (Path.Combine (shared, name, version, name + ".runtimeconfig.dev.json"), contents)
 
         interface IDisposable with
             member _.Dispose () = (dir :> IDisposable).Dispose ()
@@ -1181,9 +1198,9 @@ module TestResolveFrameworks =
         outcomeOf ours |> shouldEqual expected
 
     /// What `SelectForDll` lists for `appDll` against `muxer`'s installation after the application's own directory:
-    /// each framework's name and version, read off its directory, sorted and comma-separated; or the name of the type
-    /// of what it throws. It always lists the application's directory first.
-    let private selectOurs (muxer : string) (appDll : string) : string =
+    /// each framework's name and version, read off its directory, in order; or what it throws. It always lists the
+    /// application's directory first.
+    let private selectOursInOrder (muxer : string) (appDll : string) : Result<string list, exn> =
         let dirs =
             try
                 Ok (DotnetRuntime.SelectForDll (appDll, muxer))
@@ -1191,9 +1208,7 @@ module TestResolveFrameworks =
                 Error e
 
         match dirs with
-        | Error e ->
-            TestContext.Out.WriteLine $"SelectForDll threw: %s{e.Message}"
-            e.GetType().Name
+        | Error e -> Error e
         | Ok dirs ->
             canonical dirs.[0] |> shouldEqual (canonical (Path.GetDirectoryName appDll))
 
@@ -1203,8 +1218,16 @@ module TestResolveFrameworks =
                 let dir = canonical dir
                 $"%s{Path.GetFileName (Path.GetDirectoryName dir)} %s{Path.GetFileName dir}"
             )
-            |> Seq.sort
-            |> String.concat ","
+            |> List.ofSeq
+            |> Ok
+
+    /// `selectOursInOrder`, sorted and comma-separated; or the name of the type of what it throws.
+    let private selectOurs (muxer : string) (appDll : string) : string =
+        match selectOursInOrder muxer appDll with
+        | Error e ->
+            TestContext.Out.WriteLine $"SelectForDll threw: %s{e.Message}"
+            e.GetType().Name
+        | Ok frameworks -> frameworks |> List.sort |> String.concat ","
 
     /// hostfxr's frameworks for an outcome in which it resolved some, in `selectOurs`'s form.
     let private hostSelection (resolved : Found list) : string =
@@ -1539,34 +1562,282 @@ module TestResolveFrameworks =
         | :? NotSupportedException -> ()
         | e -> failwith $"expected NotSupportedException, got %O{e}"
 
-    /// hostfxr reads the application's runtimeconfig.dev.json before its runtimeconfig.json, and takes framework
-    /// references and roll-forward settings from it too.
-    [<Test>]
-    let ``a runtimeconfig.dev.json which affects resolution is refused`` () =
-        use dir = new TempDir ()
-        let appDll = Path.Combine (dir.Path, "app.dll")
-        File.WriteAllText (appDll, "not an assembly")
-        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), netCoreReference)
+    /// hostfxr reads the application's runtimeconfig.dev.json and then its runtimeconfig.json into one set of options,
+    /// and stamps each framework reference with the default roll-forward policy in force when it reads it. Each case is
+    /// a runtimeconfig.json, a runtimeconfig.dev.json and what comes of them over `flatMajors`: the frameworks in
+    /// order, or the exception. Except where that is `NotSupportedException`, the real hostfxr must agree.
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"rollForward": "LatestMajor"}}""",
+               "Microsoft.NETCore.App 9.0.1",
+               TestName = "a dev rollForward is the default for the runtimeconfig.json's reference")>]
+    [<TestCase("""{"runtimeOptions": {"rollForward": "LatestPatch", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"rollForward": "LatestMajor"}}""",
+               "Microsoft.NETCore.App 8.0.1",
+               TestName = "a rollForward replaces the dev one")>]
+    [<TestCase("""{"runtimeOptions": {"rollForward": "LatestMajor"}}""",
+               """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "Microsoft.NETCore.App 8.0.1",
+               TestName = "a rollForward does not reach a dev reference, read before it")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"framework": {"name": "Microsoft.AspNetCore.App", "version": "9.0.0"}}}""",
+               "Microsoft.AspNetCore.App 9.0.1,Microsoft.NETCore.App 8.0.1",
+               TestName = "a dev reference is resolved ahead of the runtimeconfig.json's")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}""",
+               """{"runtimeOptions": {"rollForward": "Major", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "Microsoft.NETCore.App 9.0.1",
+               TestName = "one framework in both files is reconciled")>]
+    [<TestCase("""{"runtimeOptions": {"rollForward": "LatestPatch", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"rollForward": "LatestMajor", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "Microsoft.NETCore.App 8.0.1",
+               TestName = "one framework in both files takes the narrower range")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}""",
+               """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "InvalidDataException",
+               TestName = "one framework in both files which cannot be reconciled is invalid")>]
+    // Each reference replaces the other, so that hostfxr restarts until it gives up.
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0+b"}}}""",
+               """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0+a"}}}""",
+               "InvalidDataException",
+               TestName = "one framework in both files, differing in build metadata, is invalid")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}""",
+               """{"runtimeOptions": {"frameworks": [{"name": "Microsoft.NETCore.App", "version": "9.0.0"}, {"name": "Microsoft.AspNetCore.App", "version": "9.0.0"}]}}""",
+               "Microsoft.AspNetCore.App 9.0.1,Microsoft.NETCore.App 9.0.1",
+               TestName = "one framework in both files comes where the runtimeconfig.json names it")>]
+    [<TestCase("""{"runtimeOptions": {"frameworks": [{"name": "Microsoft.NETCore.App", "version": "8.0.0"}]}}""",
+               """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "InvalidDataException",
+               TestName = "a frameworks array may not name a dev framework")>]
+    [<TestCase("""{"runtimeOptions": {}}""",
+               """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}, "frameworks": [{"name": "Microsoft.NETCore.App", "version": "8.0.0"}]}}""",
+               "Microsoft.NETCore.App 8.0.1",
+               TestName = "a dev file which fails keeps the references it read first")>]
+    [<TestCase("""{"runtimeOptions": {"includedFrameworks": []}}""",
+               """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "InvalidDataException",
+               TestName = "a dev framework rules out includedFrameworks")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"includedFrameworks": [{"name": "Microsoft.NETCore.App", "version": "8.0.0"}]}}""",
+               "Microsoft.NETCore.App 8.0.1",
+               TestName = "dev includedFrameworks do not make an application self-contained")>]
+    [<TestCase("""{"runtimeOptions": {"rollForward": "Major", "framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"applyPatches": true}}""",
+               "InvalidDataException",
+               TestName = "a dev applyPatches conflicts with a rollForward")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"applyPatches": true}}""",
+               "NotSupportedException",
+               TestName = "a dev applyPatches is refused")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"rollForwardOnNoCandidateFx": 2}}""",
+               "NotSupportedException",
+               TestName = "a dev rollForwardOnNoCandidateFx is refused")>]
+    [<TestCase("""{"runtimeOptions": {}}""",
+               """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0", "rollForward": "Major"}}}""",
+               "NotSupportedException",
+               TestName = "a dev reference's own rollForward is refused")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": { /* a comment */ "rollForward": "LatestMajor"}}""",
+               "Microsoft.NETCore.App 9.0.1",
+               TestName = "a dev file may hold comments")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"rollForward": "LatestMajor"}, "runtimeOptions": {}}""",
+               "Microsoft.NETCore.App 9.0.1",
+               TestName = "of two equal names in a dev file the first counts")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"additionalProbingPaths": ["/nonexistent"]}}""",
+               "Microsoft.NETCore.App 8.0.1",
+               TestName = "a dev file as the SDK writes it changes nothing")>]
+    let ``the runtimeconfig.dev.json counts in resolution`` (config : string, devConfig : string, expected : string) =
+        use root = new FakeRoot ()
+        root.PopulateRaw flatMajors (Text.Encoding.UTF8.GetBytes config)
+        root.WriteAppDevConfig devConfig
 
-        File.WriteAllText (
-            Path.Combine (dir.Path, "app.runtimeconfig.dev.json"),
-            """{"runtimeOptions": {"rollForward": "LatestMajor"}}"""
-        )
+        let resolved = resolveOurs root.Muxer root.AppDll None None
 
-        Assert.Throws<NotSupportedException> (fun () ->
-            DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer) |> ignore
-        )
-        |> ignore
+        match outcomeOf resolved with
+        | Choice1Of2 frameworks -> String.concat "," frameworks
+        | Choice2Of2 ty -> ty.Name
+        |> shouldEqual expected
 
-        // The usual contents of one, which do not affect framework resolution, are accepted.
-        File.WriteAllText (
-            Path.Combine (dir.Path, "app.runtimeconfig.dev.json"),
-            """{"runtimeOptions": {"additionalProbingPaths": ["/nonexistent"]}}"""
-        )
+        // No framework names a base, so `SelectForDll` lists the same.
+        match withHostEnv None None (fun () -> selectOursInOrder root.Muxer root.AppDll) with
+        | Ok frameworks -> String.concat "," frameworks
+        | Error e -> e.GetType().Name
+        |> shouldEqual expected
 
-        withHostEnv None None (fun () -> DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer))
-        |> Seq.length
-        |> shouldBeGreaterThan 0
+        if expected <> nameof NotSupportedException then
+            assertAgrees (runHost root.Muxer root.AppDll None None) resolved
+
+    /// hostfxr reads a framework's runtimeconfig.dev.json too, even where it has no runtimeconfig.json: the frameworks
+    /// it names are base frameworks, and its `rollForward` is their default.
+    [<TestCase("-",
+               """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               "8.0.1",
+               TestName = "a framework's dev file alone names a base")>]
+    [<TestCase("""{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "8.0.0"}}}""",
+               """{"runtimeOptions": {"rollForward": "LatestMajor"}}""",
+               "9.0.1",
+               TestName = "a framework's dev file sets the policy for its base")>]
+    let ``a framework's runtimeconfig.dev.json counts in resolution``
+        (config : string, devConfig : string, expectedBase : string)
+        =
+        use root = new FakeRoot ()
+
+        let contoso =
+            {
+                Name = "Contoso.App"
+                Version = "9.0.1"
+                Config =
+                    if config = "-" then
+                        FrameworkConfig.Absent
+                    else
+                        FrameworkConfig.Raw config
+            }
+
+        """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Contoso.App", "version": "9.0.0"}}}"""
+        |> Text.Encoding.UTF8.GetBytes
+        |> root.PopulateRaw (contoso :: flatMajors)
+
+        root.WriteFrameworkDevConfig contoso.Name contoso.Version devConfig
+
+        let ours = resolveOurs root.Muxer root.AppDll None None
+        assertAgrees (runHost root.Muxer root.AppDll None None) ours
+
+        outcomeOf ours
+        |> shouldEqual (Choice1Of2 [ "Contoso.App 9.0.1" ; $"%s{netCore} %s{expectedBase}" ])
+
+    /// A runtimeconfig.json or runtimeconfig.dev.json over `versions`, with any of a `rollForward`, a `framework`, a
+    /// `frameworks` and, rarely, an `includedFrameworks`: more ways of naming frameworks than hostfxr allows.
+    let private genOptions (versions : Map<string, string list>) : Gen<string> =
+        let array (refs : (string * string) list) : JsonNode =
+            JsonArray (refs |> List.map reference |> Array.ofList)
+
+        let sometimes (present : int) (absent : int) (gen : Gen<string * JsonNode>) : Gen<(string * JsonNode) list> =
+            Gen.frequency [ present, gen |> Gen.map List.singleton ; absent, Gen.constant [] ]
+
+        gen {
+            let! rollForward = genOptionalPolicy
+
+            let! single =
+                genReferences versions 1 1
+                |> Gen.map (fun refs -> "framework", reference (List.exactlyOne refs))
+                |> sometimes 1 1
+
+            let! several =
+                genReferences versions 0 2
+                |> Gen.map (fun refs -> "frameworks", array refs)
+                |> sometimes 1 2
+
+            let! included =
+                genReferences versions 0 1
+                |> Gen.map (fun refs -> "includedFrameworks", array refs)
+                |> sometimes 1 15
+
+            return runtimeConfig rollForward (single @ several @ included)
+        }
+
+    /// Applications and installed frameworks which each have a runtimeconfig.dev.json as arbitrary as their
+    /// runtimeconfig.json. `ResolveFrameworksForDll` must answer as hostfxr does; and so must `SelectForDll`, in
+    /// hostfxr's order, where no framework names a base.
+    [<TestCase true>]
+    [<TestCase false>]
+    let ``every resolution with runtimeconfig.dev.json files agrees with hostfxr's`` (frameworksNameBases : bool) =
+        use root = new FakeRoot ()
+        let mutable changedByDev = 0
+        let mutable resolved = 0
+
+        let property
+            (
+                installed : (Installed * string option) list,
+                config : string,
+                devConfig : string,
+                rollForward : string option,
+                toPrerelease : string option
+            )
+            =
+            root.PopulateRaw (List.map fst installed) (Text.Encoding.UTF8.GetBytes config)
+
+            let ours () =
+                resolveOurs root.Muxer root.AppDll rollForward toPrerelease
+
+            let withoutDev = ours ()
+
+            root.WriteAppDevConfig devConfig
+
+            for fx, dev in installed do
+                dev |> Option.iter (root.WriteFrameworkDevConfig fx.Name fx.Version)
+
+            let host = runHost root.Muxer root.AppDll rollForward toPrerelease
+            let withDev = ours ()
+
+            match host with
+            | HostOutcome.Resolved (_ :: _) ->
+                resolved <- resolved + 1
+
+                if outcomeOf withDev <> outcomeOf withoutDev then
+                    changedByDev <- changedByDev + 1
+            | HostOutcome.Resolved []
+            | HostOutcome.Failed _ -> ()
+
+            try
+                assertAgrees host withDev
+
+                if not frameworksNameBases then
+                    let selected =
+                        withHostEnv rollForward toPrerelease (fun () -> selectOursInOrder root.Muxer root.AppDll)
+
+                    match host, selected with
+                    | HostOutcome.Resolved frameworks, Ok selected ->
+                        selected
+                        |> shouldEqual (frameworks |> List.map (fun (name, version, _) -> $"%s{name} %s{version}"))
+                    // It lists the frameworks it finds. hostfxr may find one missing before it comes to two references
+                    // which cannot both be satisfied.
+                    | HostOutcome.Failed code, Ok _ -> code |> shouldEqual frameworkMissingFailure
+                    | HostOutcome.Failed _, Error (:? InvalidDataException) -> ()
+                    | _, Error e -> failwith $"SelectForDll threw %O{e}"
+            with e ->
+                failwith
+                    $"Disagreement for DOTNET_ROLL_FORWARD=%A{rollForward}, DOTNET_ROLL_FORWARD_TO_PRERELEASE=%A{toPrerelease}\napp: %s{config}\ndev: %s{devConfig}\ninstalled: %A{installed}\nhost: %A{host}\n%s{e.Message}"
+
+        let gen =
+            gen {
+                let! versions = genInstalledVersions
+
+                let! installed =
+                    if frameworksNameBases then
+                        genInstalled versions
+                        |> Gen.bind (
+                            List.map (fun fx ->
+                                Gen.frequency [ 1, genOptions versions |> Gen.map Some ; 2, Gen.constant None ]
+                                |> Gen.map (fun dev -> fx, dev)
+                            )
+                            >> Gen.sequenceToList
+                        )
+                    else
+                        [
+                            for KeyValue (name, versions) in versions do
+                                for version in versions do
+                                    {
+                                        Name = name
+                                        Version = version
+                                        Config = FrameworkConfig.Absent
+                                    },
+                                    None
+                        ]
+                        |> Gen.constant
+
+                let! config = genOptions versions
+                let! devConfig = genOptions versions
+                let! rollForward = Gen.frequency [ 5, Gen.constant None ; 1, Gen.map Some genPolicy ]
+                let! toPrerelease = Gen.frequency [ 4, Gen.constant None ; 1, Gen.constant (Some "1") ]
+                return installed, config, devConfig, rollForward, toPrerelease
+            }
+
+        Check.One (Config.QuickThrowOnFailure.WithMaxTest 300, Prop.forAll (Arb.fromGen gen) property)
+
+        TestContext.Out.WriteLine $"non-empty resolutions: %d{resolved}; changed by a dev file: %d{changedByDev}"
+        resolved |> shouldBeGreaterThan 40
+        changedByDev |> shouldBeGreaterThan 15
 
     /// `SelectForDll` reads the application as `ResolveFrameworksForDll` does, from where it finds it to the settings
     /// it refuses. Each case is a directory holding `app.runtimeconfig.json` and `app.runtimeconfig.dev.json` (each
@@ -1859,65 +2130,6 @@ module TestResolveFrameworks =
         |> Seq.map (fun dir -> Path.GetFileName (canonical dir))
         |> List.ofSeq
         |> shouldEqual [ "9.0.1" ]
-
-    /// hostfxr reads a framework's runtimeconfig.dev.json too, even where it has no runtimeconfig.json, and one which
-    /// names frameworks is not modelled.
-    [<Test>]
-    let ``a framework's runtimeconfig.dev.json which affects resolution is refused`` () =
-        use root = new FakeRoot ()
-
-        let installed =
-            [
-                {
-                    Name = "Contoso.App"
-                    Version = "9.0.1"
-                    Config = FrameworkConfig.Absent
-                }
-                {
-                    Name = netCore
-                    Version = "9.0.1"
-                    Config = FrameworkConfig.Present (None, [])
-                }
-            ]
-
-        let config =
-            """{"runtimeOptions": {"tfm": "net8.0", "framework": {"name": "Contoso.App", "version": "9.0.0"}}}"""
-
-        root.PopulateRaw installed (Text.Encoding.UTF8.GetBytes config)
-
-        File.WriteAllText (
-            Path.Combine (
-                Path.GetDirectoryName root.Muxer,
-                "shared",
-                "Contoso.App",
-                "9.0.1",
-                "Contoso.App.runtimeconfig.dev.json"
-            ),
-            """{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "9.0.0"}}}"""
-        )
-
-        resolveOurs root.Muxer root.AppDll None None
-        |> outcomeOf
-        |> shouldEqual (Choice2Of2 typeof<NotSupportedException>)
-
-    /// `SelectForDll` reads the runtimeconfig.dev.json too, as `ResolveFrameworksForDll` does.
-    [<Test>]
-    let ``SelectForDll refuses a runtimeconfig.dev.json which affects resolution`` () =
-        use dir = new TempDir ()
-        let appDll = Path.Combine (dir.Path, "app.dll")
-        File.WriteAllText (appDll, "not an assembly")
-        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), netCoreReference)
-
-        withHostEnv None None (fun () -> selectOurs realMuxer appDll)
-        |> shouldContainText netCore
-
-        File.WriteAllText (
-            Path.Combine (dir.Path, "app.runtimeconfig.dev.json"),
-            """{"runtimeOptions": {"frameworks": [{"name": "Microsoft.AspNetCore.App", "version": "8.0.0"}]}}"""
-        )
-
-        withHostEnv None None (fun () -> selectOurs realMuxer appDll)
-        |> shouldEqual (nameof NotSupportedException)
 
     /// realpath steps up from wherever the components before a `..` led, links resolved; it does not collapse
     /// `..` lexically.
@@ -2579,22 +2791,6 @@ module TestResolveFrameworks =
         Assert.Throws<FileNotFoundException> (fun () ->
             DotnetRuntime.ResolveFrameworksForDll (Path.Combine (dir.Path, "app.dll"), realMuxer)
             |> ignore
-        )
-        |> ignore
-
-    /// hostfxr reads a runtimeconfig.dev.json with the same reader, comments and all, and takes the first of two
-    /// equal property names.
-    [<TestCase("""{"runtimeOptions": { /* a comment */ "rollForward": "LatestMajor"}}""")>]
-    [<TestCase("""{"runtimeOptions": {"rollForward": "LatestMajor"}, "runtimeOptions": {}}""")>]
-    let ``a runtimeconfig.dev.json is read as hostfxr reads it`` (devConfig : string) =
-        use dir = new TempDir ()
-        let appDll = Path.Combine (dir.Path, "app.dll")
-        File.WriteAllText (appDll, "not an assembly")
-        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.json"), netCoreReference)
-        File.WriteAllText (Path.Combine (dir.Path, "app.runtimeconfig.dev.json"), devConfig)
-
-        Assert.Throws<NotSupportedException> (fun () ->
-            DotnetRuntime.ResolveFrameworksForDll (appDll, realMuxer) |> ignore
         )
         |> ignore
 
